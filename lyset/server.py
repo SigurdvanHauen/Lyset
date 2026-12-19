@@ -1120,6 +1120,13 @@ def _on_auto_command(mode: str, detail: str, changed: bool = True):
     _push(payload)
 
 
+def _on_auto_plan(rows: list[dict]):
+    """Persist each optimiser re-plan (see store.save_auto_plan) and tell open
+    dashboards, so the auto-mode plan view refreshes."""
+    store.save_auto_plan(rows, time.time())
+    _push({'type': 'auto_plan'})
+
+
 # ── App lifecycle ─────────────────────────────────────────────────────────────
 
 def _start_worker(host: str, port: int, slave_id: int, poll_interval: float):
@@ -1309,6 +1316,7 @@ async def lifespan(app: FastAPI):
     # connected and prices/data are available, and _applied is empty so the
     # first decision re-asserts every register.
     _auto_controller.set_command_callback(_on_auto_command)
+    _auto_controller.set_plan_callback(_on_auto_plan)
     autostart = os.getenv('AUTO_CONTROLLER_AUTOSTART', '1').strip().lower() \
         not in ('0', 'false', 'no', 'off')
     _auto_controller.enabled = autostart
@@ -1710,6 +1718,41 @@ async def api_automode_get():
         'ev_lock_reason': _auto_controller.ev_lock_reason,
         'commands':       cmds,
     }
+
+
+def _auto_plan_view(hours: float) -> dict:
+    """Plan vs. actual over [now − hours, now + hours] for the auto-mode view:
+    the optimiser's stored plan (past slots = the last plan made before they ran),
+    the controller's actual mode changes, measured battery SoC/power and import
+    prices. Blocking; run in executor."""
+    now_ms  = int(time.time() * 1000)
+    from_ms = now_ms - int(hours * 3_600_000)
+    to_ms   = now_ms + int(hours * 3_600_000)
+    # Commands from a day earlier, so the mode already active at from_ms is known.
+    cmds = store.load_auto_commands(from_ms / 1000 - 86_400)
+    first = next((i for i, c in enumerate(cmds) if c['ts'] * 1000 >= from_ms), len(cmds))
+    cmds = cmds[max(0, first - 1):]
+    prices = [{'ts': p['ts'], 'import': p['import']}
+              for p in store.load_prices(from_ms - 3_600_000, to_ms)]
+    return {
+        'now_ms':            now_ms,
+        'from_ms':           from_ms,
+        'to_ms':             to_ms,
+        'optimizer_enabled': optimizer_enabled(),
+        'auto_enabled':      _auto_controller.enabled,
+        'plan':              store.load_auto_plan(from_ms - 900_000, to_ms),
+        'commands':          cmds,
+        'battery':           store.load_battery_avg_buckets(from_ms / 1000, now_ms / 1000),
+        'prices':            prices,
+    }
+
+
+@app.get('/api/automode/plan')
+async def api_automode_plan(hours: float = 12):
+    """Plan vs. actual for the auto-mode view; hours (each side of now) is clamped 1–48."""
+    hours = max(1.0, min(48.0, hours))
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, _auto_plan_view, hours)
 
 
 @app.post('/api/automode')

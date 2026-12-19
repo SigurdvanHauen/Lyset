@@ -84,6 +84,14 @@ def _get_con() -> sqlite3.Connection:
             'CREATE INDEX IF NOT EXISTS idx_auto_commands_ts ON auto_commands (ts)'
         )
         _con.execute(
+            # The optimiser's plan per 15-min slot (mode 'sc'|'hold'|'charge', planned
+            # SoC at the slot's end). Each re-plan replaces the current slot onward, so
+            # a past slot keeps the LAST plan made for it — what Lyset meant to do when
+            # the slot ran, to compare against the auto_commands log.
+            'CREATE TABLE IF NOT EXISTS auto_plan '
+            '(ts_ms INTEGER PRIMARY KEY, mode TEXT, soc REAL, planned_at REAL)'
+        )
+        _con.execute(
             # EV charger cloud-poll history (EVChargerWorker). status is the raw
             # top-level FusionSolar device status code (meaning unconfirmed for
             # this device type). total_energy_kwh is a LIFETIME cumulative
@@ -510,6 +518,45 @@ def load_auto_commands(from_ts: float) -> list[dict]:
             (from_ts,),
         ).fetchall()
     return [{'ts': ts, 'mode': mode, 'detail': detail} for ts, mode, detail in rows]
+
+
+def save_auto_plan(rows: list[dict], planned_at: float):
+    """Replace the stored optimiser plan from rows[0]'s slot onward with `rows`
+    ([{ts_ms, mode, soc}], ascending). Earlier slots keep their last plan."""
+    if not rows:
+        return
+    with _lock:
+        con = _get_con()
+        con.execute('DELETE FROM auto_plan WHERE ts_ms >= ?', (rows[0]['ts_ms'],))
+        con.executemany('INSERT OR REPLACE INTO auto_plan VALUES (?, ?, ?, ?)',
+                        [(r['ts_ms'], r['mode'], r.get('soc'), planned_at) for r in rows])
+        con.commit()
+
+
+def load_auto_plan(from_ms: int, to_ms: int) -> list[dict]:
+    """Stored optimiser plan slots with ts_ms in [from_ms, to_ms), ascending."""
+    with _lock:
+        rows = _get_con().execute(
+            'SELECT ts_ms, mode, soc FROM auto_plan WHERE ts_ms >= ? AND ts_ms < ? '
+            'ORDER BY ts_ms', (from_ms, to_ms),
+        ).fetchall()
+    return [{'ts_ms': t, 'mode': m, 'soc': s} for t, m, s in rows]
+
+
+def load_battery_avg_buckets(from_ts: float, to_ts: float, step_s: int = 300) -> list[dict]:
+    """Average battery SoC (%) and power (W, + = charging) per step_s window,
+    ascending: [{ts_ms (bucket start), soc, batt_w}]. Windows without polls are absent."""
+    with _lock:
+        rows = _get_con().execute(
+            'SELECT CAST(ts / ? AS INTEGER) AS b, '
+            '       AVG(json_extract(data, "$.batt_soc")), '
+            '       AVG(json_extract(data, "$.batt_power")) '
+            'FROM polls WHERE ts >= ? AND ts < ? GROUP BY b ORDER BY b',
+            (step_s, from_ts, to_ts),
+        ).fetchall()
+    return [{'ts_ms': int(b) * step_s * 1000,
+             'soc': round(s, 1) if s is not None else None,
+             'batt_w': round(w) if w is not None else None} for b, s, w in rows]
 
 
 def purge_power_outliers(threshold_w: float = 35_000) -> int:

@@ -610,6 +610,8 @@ input[type=checkbox] { width: 16px; height: 16px; cursor: pointer; accent-color:
 
   /* Modal: full-width on narrow screens */
   .modal-box { width: 98vw !important; height: min(90dvh, 520px) !important; }
+  .modal-hdr { flex-wrap: wrap; gap: 8px; }
+  .modal-actions { flex-wrap: wrap; }
 
   /* Log: shorter height so it fits */
   #log-out { height: calc(100dvh - 150px); }
@@ -658,7 +660,7 @@ input[type=checkbox] { width: 16px; height: 16px; cursor: pointer; accent-color:
     </section>
 
     <!-- What Lyset is doing right now, in plain words -->
-    <div id="auto-status-bar" class="status-strip clickable" onclick="openAutoChart()" title="Click for the auto-mode command history">
+    <div id="auto-status-bar" class="status-strip clickable" onclick="openAutoChart()" title="Click for the plan vs. what actually ran (± 6/12/24 h)">
       <span id="d-status-dot" class="status-dot"></span>
       <div class="status-text">
         <div id="d-status-title" class="status-title">Waiting for data&hellip;</div>
@@ -915,7 +917,7 @@ input[type=checkbox] { width: 16px; height: 16px; cursor: pointer; accent-color:
     <div class="modal-hdr">
       <div>
         <div class="modal-hdr-title" id="modal-title"></div>
-        <div class="modal-hdr-hint">Scroll to zoom &middot; Drag to pan</div>
+        <div class="modal-hdr-hint" id="modal-hint">Scroll to zoom &middot; Drag to pan</div>
       </div>
       <div class="modal-actions">
         <button id="modal-day-prev" onclick="savingsDayStep(-1)" title="Previous day" style="font-size:14px;padding:4px 11px;display:none">&#8249;</button>
@@ -925,6 +927,11 @@ input[type=checkbox] { width: 16px; height: 16px; cursor: pointer; accent-color:
         <button id="modal-pred-btn" onclick="toggleModalPred()" title="Show/hide the predicted line and its confidence band" style="font-size:11px;padding:4px 10px;display:none;border-color:var(--accent)">Predicted: On</button>
         <button id="modal-bands-btn" onclick="toggleBands()" style="font-size:11px;padding:4px 10px;display:none;border-color:var(--accent)">Bands: On</button>
         <button id="modal-smooth-btn" onclick="toggleSmooth()" style="font-size:11px;padding:4px 10px;border-color:var(--accent)">Smooth: On</button>
+        <span id="modal-range" style="display:none;gap:4px">
+          <button data-h="6"  onclick="setAutoPlanHours(6)"  title="6 hours back and 6 hours ahead"  style="font-size:11px;padding:4px 9px">±6 h</button>
+          <button data-h="12" onclick="setAutoPlanHours(12)" title="12 hours back and 12 hours ahead" style="font-size:11px;padding:4px 9px">±12 h</button>
+          <button data-h="24" onclick="setAutoPlanHours(24)" title="24 hours back and 24 hours ahead" style="font-size:11px;padding:4px 9px">±24 h</button>
+        </span>
         <button onclick="resetZoom()" style="font-size:11px;padding:4px 10px">Reset zoom</button>
         <button class="modal-close" onclick="closeModal()">&#215;</button>
       </div>
@@ -1205,6 +1212,7 @@ function dispatch(msg) {
     case 'consumption_forecast': onConsumptionForecast(msg.payload); break;
     case 'power_forecast':        onPowerForecast(msg.payload);      break;
     case 'auto_mode':             onAutoMode(msg);                   break;
+    case 'auto_plan':             if (_modalKey === '_auto_mode') _scheduleAutoPlanRefresh(); break;
     case 'auto_history':          onAutoHistory(msg.commands);        break;
     case 'ev_charger_data':       onEvChargerData(msg.payload);      break;
     case 'ev_charger_status':     onEvChargerStatus(msg.msg, msg.ok); break;
@@ -2046,6 +2054,9 @@ function closeModal() {
   _hideSavingsNav();
   _modalFull = null; _modalFullKey = null;
   _modalFcKey = null; _modalFcSolar = _modalFcCons = _modalFcPower = null;
+  document.getElementById('modal-range').style.display = 'none';
+  const hint = document.getElementById('modal-hint');
+  if (hint) hint.textContent = _MODAL_HINT_DEFAULT;
 }
 
 function overlayClick(e) {
@@ -2507,7 +2518,7 @@ function onAutoMode(msg) {
   if (msg.cmd) {
     _autoCommands.push(msg.cmd);
     // Refresh chart if it's open
-    if (_modalChart && _modalKey === '_auto_mode') openAutoChart();
+    if (_modalKey === '_auto_mode') _scheduleAutoPlanRefresh();
     refreshPlanChart();
   }
 }
@@ -2525,84 +2536,212 @@ async function toggleAutoMode() {
   }
 }
 
-function openAutoChart() {
-  const n = AUTO_MODES.length;
+// ── Auto mode view: optimiser plan vs. what actually ran ───────────────────────
+// Opened from the auto-mode status banner. Two colour lanes over a ±N h window —
+// "Plan" (the optimiser's plan; a past slot shows the last plan made before it ran)
+// and "Actual" (the controller's mode changes) — above planned vs. measured battery
+// SoC and the import price, so a planned charge that never happened stands out.
+const _MODAL_HINT_DEFAULT = 'Scroll to zoom \u00b7 Drag to pan';
+let _autoPlanHours = +(localStorage.getItem('autoPlanHours') || 12);
+let _autoPlanTimer = null;
+let _autoPlanSeq = 0;
+const _PLAN_LANE = {
+  charge: { label: 'Grid charge',      color: AUTO_MODES[2].color },
+  hold:   { label: 'Hold battery',     color: AUTO_MODES[3].color },
+  sc:     { label: 'Self-consumption', color: AUTO_MODES[5].color },
+};
 
-  // Build stepped line: each command is the start of an interval
-  const pts = [];
-  for (const c of _autoCommands) {
-    pts.push({ x: c.ts * 1000, y: AUTO_MODE_IDX[c.mode] ?? 0, detail: c.detail });
-  }
-  // Extend the last segment to now
-  if (pts.length > 0) {
-    pts.push({ x: Date.now(), y: pts[pts.length - 1].y, detail: '(current)' });
-  }
+function _scheduleAutoPlanRefresh() {
+  clearTimeout(_autoPlanTimer);
+  _autoPlanTimer = setTimeout(() => { if (_modalKey === '_auto_mode') openAutoChart(); }, 1500);
+}
 
-  document.getElementById('modal-title').textContent = 'Auto Mode — Command History';
-  document.getElementById('modal-fc-btn').style.display    = 'none';
-  document.getElementById('modal-bands-btn').style.display = 'none';
-  document.getElementById('modal-smooth-btn').style.display = 'none';
+function setAutoPlanHours(h) {
+  _autoPlanHours = h;
+  try { localStorage.setItem('autoPlanHours', String(h)); } catch (e) {}
+  openAutoChart();
+}
+
+// Merge consecutive same-mode pieces into [from, to, key] segments.
+function _mergeSegs(pieces) {
+  const out = [];
+  for (const [a, b, k, extra] of pieces) {
+    const last = out[out.length - 1];
+    if (last && last[2] === k && Math.abs(last[1] - a) < 1000) last[1] = b;
+    else out.push([a, b, k, extra]);
+  }
+  return out;
+}
+
+function _segAt(segs, x) {
+  for (const s of segs) if (x >= s[0] && x < s[1]) return s;
+  return null;
+}
+
+const _autoLanesPlugin = {
+  id: 'autoLanes',
+  afterDraw(chart, _args, opts) {
+    const { ctx, chartArea: ca, scales: { x: xs } } = chart;
+    if (!opts || !opts.lanes) return;
+    ctx.save();
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.textBaseline = 'middle';
+    opts.lanes.forEach((lane, i) => {
+      const y = ca.top - 44 + i * 20, h = 15;
+      ctx.fillStyle = '#1C2032';
+      ctx.fillRect(ca.left, y, ca.right - ca.left, h);
+      for (const [a, b, , color] of lane.segs) {
+        const x0 = Math.max(ca.left, xs.getPixelForValue(a));
+        const x1 = Math.min(ca.right, xs.getPixelForValue(b));
+        if (x1 <= x0) continue;
+        ctx.fillStyle = color;
+        ctx.fillRect(x0, y, x1 - x0, h);
+      }
+      for (const [a, b] of (lane.warn || [])) {      // red stripes: charge commanded, none happening
+        const x0 = Math.max(ca.left, xs.getPixelForValue(a));
+        const x1 = Math.min(ca.right, xs.getPixelForValue(b));
+        if (x1 <= x0) continue;
+        ctx.save();
+        ctx.beginPath(); ctx.rect(x0, y, x1 - x0, h); ctx.clip();
+        ctx.strokeStyle = '#EF4444'; ctx.lineWidth = 2;
+        for (let sx = x0 - h; sx < x1; sx += 6) { ctx.beginPath(); ctx.moveTo(sx, y + h); ctx.lineTo(sx + h, y); ctx.stroke(); }
+        ctx.restore();
+      }
+      ctx.fillStyle = '#8892AA';
+      ctx.textAlign = 'right';
+      ctx.fillText(lane.name, ca.left - 6, y + h / 2);
+      if (!lane.segs.length && lane.empty) {
+        ctx.textAlign = 'left';
+        ctx.fillText(lane.empty, ca.left + 6, y + h / 2);
+      }
+    });
+    // "now" marker through the lanes and the chart
+    const nx = xs.getPixelForValue(opts.now);
+    if (nx >= ca.left && nx <= ca.right) {
+      ctx.strokeStyle = '#E2E8F4';
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(nx, ca.top - 46); ctx.lineTo(nx, ca.bottom); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#E2E8F4';
+      ctx.textAlign = 'center';
+      ctx.fillText('now', nx, ca.top - 54);
+    }
+    ctx.restore();
+  },
+};
+
+async function openAutoChart() {
+  const seq = ++_autoPlanSeq;
+  document.getElementById('modal-title').textContent = 'Auto mode \u2014 plan vs. actual';
+  for (const id of ['modal-fc-btn', 'modal-bands-btn', 'modal-smooth-btn', 'modal-pred-btn'])
+    document.getElementById(id).style.display = 'none';
+  const range = document.getElementById('modal-range');
+  range.style.display = 'inline-flex';
+  for (const b of range.querySelectorAll('button'))
+    b.style.borderColor = (+b.dataset.h === _autoPlanHours) ? 'var(--accent)' : '';
+  const swatch = (c, t) => `<span style="white-space:nowrap;margin-right:8px"><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:${c};margin-right:3px;vertical-align:-1px"></span>${t}</span> `;
+  document.getElementById('modal-hint').innerHTML =
+    swatch(AUTO_MODES[2].color, 'Grid charge') + swatch(AUTO_MODES[3].color, 'Hold') +
+    swatch(AUTO_MODES[5].color, 'Self-consumption') + swatch(AUTO_MODES[7].color, 'EV lock') +
+    swatch(AUTO_MODES[4].color, 'Arb. discharge') + swatch(AUTO_MODES[1].color, 'PV limited') +
+    swatch('repeating-linear-gradient(135deg,#EF4444 0 2px,transparent 2px 4px)', 'Charge not happening');
   document.getElementById('modal-overlay').classList.add('active');
-  if (_modalChart) { _modalChart.destroy(); _modalChart = null; }
   _modalKey = '_auto_mode';
 
-  const tooltip = {
-    backgroundColor: '#1C2032', titleColor: '#8892AA',
-    bodyColor: '#E2E8F4', borderColor: '#2D3555', borderWidth: 1, padding: 10,
-    callbacks: {
-      title: ctx => new Date(ctx[0].parsed.x).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
-      label: ctx => {
-        const p = pts[ctx.dataIndex];
-        const modeLabel = AUTO_MODES[Math.round(ctx.parsed.y)]?.label ?? '—';
-        return p ? `${modeLabel}: ${p.detail}` : modeLabel;
-      },
-    },
-  };
-
-  if (pts.length === 0) {
-    // No commands yet — show empty chart with a message
-    _modalChart = new Chart(document.getElementById('modal-canvas').getContext('2d'), {
-      type: 'line',
-      data: { datasets: [{ data: [], borderColor: '#34D399', borderWidth: 2 }] },
-      options: {
-        responsive: true, maintainAspectRatio: false, animation: false,
-        plugins: {
-          legend: { display: false },
-          tooltip: { enabled: false },
-        },
-        scales: {
-          x: { type: 'linear', ticks: { color: '#8892AA' }, grid: { color: '#2D3555' } },
-          y: { min: 0, max: n - 0.5, ticks: { color: '#8892AA', stepSize: 1, callback: v => Number.isInteger(v) && v < n ? AUTO_MODES[v]?.label : '' }, grid: { color: '#2D3555' } },
-        },
-      },
-    });
+  let d;
+  try {
+    const r = await fetch('/api/automode/plan?hours=' + _autoPlanHours);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    d = await r.json();
+  } catch (e) {
+    toast('Could not load the auto-mode plan: ' + e.message, 'terr');
     return;
   }
+  if (seq !== _autoPlanSeq || _modalKey !== '_auto_mode') return;   // closed or superseded
 
+  const now = d.now_ms, from = d.from_ms, to = d.to_ms;
+  const planSegs = _mergeSegs(d.plan.map(p => [p.ts_ms, p.ts_ms + 900000, p.mode,
+    (_PLAN_LANE[p.mode] || _PLAN_LANE.sc).color]));
+  const cmds = d.commands;
+  const actSegs = cmds.map((c, i) => {
+    const a = c.ts * 1000, b = i + 1 < cmds.length ? cmds[i + 1].ts * 1000 : now;
+    const m = AUTO_MODES[AUTO_MODE_IDX[c.mode] ?? 5];
+    return [Math.max(a, from), b, c.mode, m.color, c.detail];
+  }).filter(s => s[1] > s[0]);
+
+  const socAct  = d.battery.filter(b => b.soc != null).map(b => ({ x: b.ts_ms + 150000, y: b.soc }));
+  const lastSoc = socAct.length ? socAct[socAct.length - 1] : null;
+  const socPlan = d.plan.filter(p => p.ts_ms + 900000 > now && p.soc != null)
+                        .map(p => ({ x: p.ts_ms + 900000, y: p.soc }));
+  if (lastSoc && socPlan.length) socPlan.unshift({ x: now, y: lastSoc.y });
+  const price = d.prices.filter(p => p.import != null).map(p => ({ x: Math.max(p.ts, from), y: p.import }));
+  if (price.length) price.push({ x: to, y: price[price.length - 1].y });
+
+  // 5-min buckets where a grid charge was commanded but the battery drew < 200 W
+  // (and wasn't simply full) — the "planned charge didn't happen" case.
+  const warnSegs = _mergeSegs(d.battery.filter(b => {
+    const a = _segAt(actSegs, b.ts_ms + 150000);
+    return a && a[2] === 'grid_charge' && b.batt_w != null && b.batt_w < 200 && (b.soc ?? 0) < 95;
+  }).map(b => [b.ts_ms, b.ts_ms + 300000, 'warn']));
+  const battAt = x => {
+    let best = null;
+    for (const b of d.battery) { if (b.ts_ms <= x) best = b; else break; }
+    return best && x - best.ts_ms < 600000 ? best : null;
+  };
+
+  if (_modalChart) { _modalChart.destroy(); _modalChart = null; }
+  const span = to - from;
   _modalChart = new Chart(document.getElementById('modal-canvas').getContext('2d'), {
     type: 'line',
+    plugins: [_autoLanesPlugin],
     data: {
-      datasets: [{
-        data: pts,
-        borderWidth: 2,
-        pointRadius: pts.map((_, i) => i === pts.length - 1 ? 0 : 4),
-        pointHoverRadius: 8,
-        fill: true,
-        stepped: 'before',
-        tension: 0,
-        segment: {
-          borderColor:     ctx => AUTO_MODES[Math.round(ctx.p1.parsed.y)]?.color,
-          backgroundColor: ctx => (AUTO_MODES[Math.round(ctx.p0.parsed.y)]?.color ?? '#888') + '22',
-        },
-        pointBackgroundColor: pts.map(p => AUTO_MODES[p.y]?.color ?? '#888'),
-      }],
+      datasets: [
+        { label: 'Battery % (actual)', data: socAct, yAxisID: 'y', borderColor: '#4F8EF7',
+          backgroundColor: '#4F8EF722', fill: true, borderWidth: 2, pointRadius: 0, tension: 0.2 },
+        { label: 'Battery % (planned)', data: socPlan, yAxisID: 'y', borderColor: '#4F8EF7',
+          borderDash: [5, 4], borderWidth: 2, pointRadius: 0, tension: 0.2 },
+        { label: 'Import price (DKK/kWh)', data: price, yAxisID: 'y2', borderColor: '#F472B6',
+          borderWidth: 1.5, pointRadius: 0, stepped: 'before' },
+      ],
     },
     options: {
       responsive: true, maintainAspectRatio: false, animation: false,
-      interaction: { mode: 'index', intersect: false },
+      layout: { padding: { top: 60 } },
+      interaction: { mode: 'nearest', axis: 'x', intersect: false },
       plugins: {
-        legend: { display: false },
-        tooltip,
+        autoLanes: {
+          now,
+          lanes: [
+            { name: 'Plan', segs: planSegs.map(s => [s[0], s[1], s[2], s[3]]),
+              empty: d.optimizer_enabled ? 'No plan stored yet' : 'No plan: the optimiser is off (Settings \u2192 Auto controller)' },
+            { name: 'Actual', segs: actSegs.map(s => [s[0], s[1], s[2], s[3]]), warn: warnSegs,
+              empty: 'No commands in this window' },
+          ],
+        },
+        legend: { display: true, position: 'bottom',
+                  labels: { color: '#8892AA', boxWidth: 18, font: { size: 10 } } },
+        tooltip: {
+          backgroundColor: '#1C2032', titleColor: '#8892AA', bodyColor: '#E2E8F4',
+          borderColor: '#2D3555', borderWidth: 1, padding: 10,
+          callbacks: {
+            title: ctx => new Date(ctx[0].parsed.x).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }),
+            label: ctx => `${ctx.dataset.label}: ${ctx.parsed.y.toFixed(ctx.dataset.yAxisID === 'y2' ? 2 : 0)}`,
+            footer: ctx => {
+              const x = ctx[0].parsed.x, out = [];
+              const p = _segAt(planSegs, x);
+              out.push('Plan: ' + (p ? (_PLAN_LANE[p[2]] || {}).label : '\u2014'));
+              const a = x <= now ? _segAt(actSegs, x) : null;
+              if (x <= now) {
+                out.push('Actual: ' + (a ? AUTO_MODES[AUTO_MODE_IDX[a[2]] ?? 5].label : '\u2014'));
+                const b = battAt(x);
+                if (b && b.batt_w != null) out.push(`Battery power: ${b.batt_w >= 0 ? '+' : ''}${(b.batt_w / 1000).toFixed(2)} kW`);
+                if (_segAt(warnSegs, x)) out.push('\u26a0 Charge commanded, but the battery is not charging');
+                if (a && a[4]) out.push(a[4].length > 90 ? a[4].slice(0, 90) + '\u2026' : a[4]);
+              }
+              return out;
+            },
+          },
+        },
         zoom: {
           zoom: { wheel: { enabled: true }, pinch: { enabled: true }, mode: 'x' },
           pan:  { enabled: true, mode: 'x' },
@@ -2610,21 +2749,32 @@ function openAutoChart() {
       },
       scales: {
         x: {
-          type: 'linear',
+          type: 'linear', min: from, max: to,
+          // Ticks on whole local hours (every 1/2/4/6 h by visible span), not at odd
+          // offsets from the window edge.
+          afterBuildTicks: axis => {
+            const vis = axis.max - axis.min, H = 3600e3;
+            const step = vis <= 8 * H ? H : vis <= 16 * H ? 2 * H : vis <= 32 * H ? 4 * H : 6 * H;
+            const t0 = new Date(axis.min); t0.setMinutes(0, 0, 0);
+            const ticks = [];
+            for (let t = t0.getTime(); t <= axis.max; t += H)
+              if (t >= axis.min && new Date(t).getHours() % (step / H) === 0) ticks.push({ value: t });
+            axis.ticks = ticks;
+          },
           ticks: {
-            color: '#8892AA', font: { size: 10 }, maxTicksLimit: 8,
-            callback: v => new Date(v).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            color: '#8892AA', font: { size: 10 }, autoSkip: false,
+            callback: v => new Date(v).toLocaleString([], span > 26 * 3600e3
+              ? { weekday: 'short', hour: '2-digit', minute: '2-digit' }
+              : { hour: '2-digit', minute: '2-digit' }),
           },
           grid: { color: '#2D3555' },
         },
-        y: {
-          min: 0, max: n - 0.5,
-          ticks: {
-            color: '#8892AA', font: { size: 10 }, stepSize: 1,
-            callback: v => (Number.isInteger(v) && v >= 0 && v < n) ? AUTO_MODES[v].label : '',
-          },
-          grid: { color: '#2D3555' },
-        },
+        y: { min: 0, max: 100, position: 'left',
+             title: { display: true, text: 'Battery %', color: '#8892AA', font: { size: 10 } },
+             ticks: { color: '#8892AA', font: { size: 10 }, stepSize: 25 }, grid: { color: '#2D3555' } },
+        y2: { position: 'right', beginAtZero: true,
+              title: { display: true, text: 'DKK/kWh', color: '#8892AA', font: { size: 10 } },
+              ticks: { color: '#8892AA', font: { size: 10 } }, grid: { display: false } },
       },
     },
   });

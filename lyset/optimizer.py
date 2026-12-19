@@ -51,15 +51,16 @@ def _step(soc: np.ndarray, mode: int, pv_kw: float, load_kw: float, ev_kw: float
 
 def plan(soc: float, prev_mode: int, slots: list[dict], cap_kwh: float,
          switch_penalty: float, min_soc: float, pmax_kw: float,
-         chg_eff: float, dis_eff: float) -> list[int]:
+         chg_eff: float, dis_eff: float, return_soc: bool = False):
     """
     Optimal mode for every slot in `slots` (15-min, ascending; keys pv_w, load_w,
     ev_w, import, export), starting from `soc` with the battery currently in
-    `prev_mode`. Returns [] when there is nothing to plan.
+    `prev_mode`. Returns [] when there is nothing to plan. With return_soc=True,
+    returns (modes, socs) where socs[k] is the planned SoC at the END of slot k.
     """
     K = len(slots)
     if K == 0 or cap_kwh <= 0:
-        return []
+        return ([], []) if return_soc else []
     grid_s = np.linspace(min_soc, 100.0, _SOC_STEPS)
     term = float(np.mean([s['import'] for s in slots])) * dis_eff
     V = np.tile(-(grid_s - min_soc) / 100.0 * cap_kwh * dis_eff * term, (_N_MODES, 1))
@@ -82,11 +83,12 @@ def plan(soc: float, prev_mode: int, slots: list[dict], cap_kwh: float,
         V = tot.min(axis=1)
     trans.reverse()
 
-    modes, cur, pm = [], float(np.clip(soc, min_soc, 100.0)), prev_mode
+    modes, socs, cur, pm = [], [], float(np.clip(soc, min_soc, 100.0)), prev_mode
     for k in range(K):
         j = int(np.argmin(np.abs(grid_s - cur)))
         m = int(policy[k, pm, j])
         modes.append(m)
         cur = float(np.interp(cur, grid_s, trans[k][m]))
+        socs.append(cur)
         pm = m
-    return modes
+    return (modes, socs) if return_soc else modes

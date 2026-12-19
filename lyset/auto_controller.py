@@ -121,6 +121,8 @@ OPTIMIZER_HORIZON_H = 36
 # doesn't cap the charge; every non-charging branch writes it back to 0.
 _GRID_CHARGE_ON = 'AutoCtrl: charge from grid ON (wakes a sleeping battery)'
 
+_PLAN_MODE_NAMES = {optimizer.SC: 'sc', optimizer.HOLD: 'hold', optimizer.CHARGE: 'charge'}
+
 _READBACK_KEYS = {47086: 'batt_working_mode', 47087: 'grid_charge_enable', 47100: 'batt_forced_mode'}
 
 
@@ -474,6 +476,7 @@ class AutoController:
         self.last_action_ts:  Optional[float] = None
         self.last_mode:       Optional[str]   = None  # last decision mode (e.g. 'export_limited')
         self._on_command:     Optional[Callable[[str, str, bool], None]] = None
+        self._on_plan:        Optional[Callable[[list[dict]], None]] = None  # optimiser plan sink
         self._grid_charging:  bool            = False  # grid-charge commitment state
         self._gc_floor_price: Optional[float] = None   # cheapest import banked this charge
                                                        # episode; blocks re-charging at a
@@ -504,6 +507,11 @@ class AutoController:
         self._applied_ts: dict[int, float]        = {}   # addr → time.time() it was last written
         self._forced_slot: Optional[int]          = None # 15-min slot the forced period was last renewed
         self._ev_cloud_charging:  Optional[bool]  = None  # latest FusionSolar cross-check signal
+
+    def set_plan_callback(self, cb: Callable[[list[dict]], None]):
+        """Called with [{ts_ms, mode ('sc'|'hold'|'charge'), soc}, ...] each time the
+        optimiser re-plans (once per 15-min slot), first row = the current slot."""
+        self._on_plan = cb
 
     def set_command_callback(self, cb: Callable[[str, str, bool], None]):
         self._on_command = cb
@@ -645,11 +653,25 @@ class AutoController:
                                 lambda t: self._solar_at((t // 1_800_000 + 1) * 1_800_000),
                                 self._load_at, price_at)
         cap = data.get('batt_rated_capacity') or 5.0
-        modes = optimizer.plan(batt_soc, self._opt_mode, slots, cap, optimizer_switch_penalty(),
-                               _PLAN_MIN_SOC, min(_GRID_CHARGE_W / 1000.0, cap * 0.5),
-                               _CHARGE_EFF, _DISCHARGE_EFF) if self._load_fc else []
+        modes, socs = optimizer.plan(batt_soc, self._opt_mode, slots, cap, optimizer_switch_penalty(),
+                                     _PLAN_MIN_SOC, min(_GRID_CHARGE_W / 1000.0, cap * 0.5),
+                                     _CHARGE_EFF, _DISCHARGE_EFF,
+                                     return_soc=True) if self._load_fc else ([], [])
         self._opt_slot, self._opt_plan = slot, modes
         self._opt_mode = modes[0] if modes else optimizer.SC
+        if self._on_plan and modes:
+            # Persisted so the auto-mode view can show plan vs. what actually ran. A
+            # CHARGE at a full pack is executed as HOLD (see _decide), so log it as such.
+            rows, before = [], batt_soc
+            for sl, m, s in zip(slots, modes, socs):
+                if m == optimizer.CHARGE and before >= FULL_SOC:
+                    m = optimizer.HOLD
+                rows.append({'ts_ms': sl['ts'], 'mode': _PLAN_MODE_NAMES[m], 'soc': round(s, 1)})
+                before = s
+            try:
+                self._on_plan(rows)
+            except Exception as exc:   # a logging failure must never stop control
+                log.warning('AutoCtrl: saving the plan failed — %s', exc)
         return self._opt_mode
 
     def _reserve_energy_kwh(self, from_ms: int, to_ms: int, export_now: float,
