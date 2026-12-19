@@ -181,6 +181,12 @@ SCHEMA: list[dict] = [
              'help': 'Cost the optimiser counts per mode change. Higher = fewer commands to the '
              'SDongle, slightly smaller savings (replay: 0.2 → 3.1 changes/day, 0.5 → 1.7, '
              '1.0 → 0.8). Takes effect from the next 15-min slot.'},
+            {'key': 'BATTERY_WEAR_DKK_KWH', 'label': 'Battery wear cost (DKK/kWh)',
+             'type': 'number', 'default': '0.4', 'min': 0, 'max': 5,
+             'help': 'Cost the optimiser counts per kWh discharged, on top of the ~14 % energy loss, '
+             'so it only cycles the battery when the price gap is worth it. Higher = fewer cycles, '
+             'smaller savings (replay Oct–Dec 2026: 0 → 3.1 kWh/day and 3.5 DKK/day saved, 0.4 → 2.1 kWh '
+             'and 3.2 DKK, 0.7 → 1.6 kWh and 2.8 DKK). Takes effect from the next 15-min slot.'},
             {'key': 'ARBITRAGE_ENABLED', 'label': 'Allow discharge arbitrage', 'type': 'bool',
              'default': '1', 'help': 'Let the planner force-discharge the battery to the grid when '
              'the export price beats the cheapest upcoming import. Turn off to keep stored energy '

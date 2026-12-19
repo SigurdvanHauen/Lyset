@@ -47,7 +47,7 @@ from .ev_charger import EVChargerWorker, worker_from_env as ev_charger_from_env
 from .nas_backup import NasBackupWorker, worker_from_env as nas_backup_from_env
 from .auto_controller import (
     AutoController, arbitrage_enabled, arbitrage_min_gain, battery_load_w, grid_charge_enabled,
-    optimizer_enabled, optimizer_switch_penalty, optimizer_slots, FULL_SOC,
+    optimizer_enabled, optimizer_switch_penalty, battery_wear_dkk, USABLE_CAP_FACTOR, optimizer_slots, FULL_SOC,
     NEGATIVE_EXPORT_DKK, EXPORT_RESUME_DKK, CHEAP_IMPORT_DKK,
     GRID_CHARGE_W, GRID_CHARGE_TARGET_MAX, GRID_CHARGE_RESTART_GAP,
     FORCE_CHARGE_SOC_MAX, MAX_FORCE_CHARGE_W,
@@ -213,7 +213,8 @@ def _optimizer_plan_modes(start_soc, capacity_kwh, solar_fc, load_fc, prices_sor
                             lambda t: load_by_ts.get(t, 0.0), _price_pair)
     modes = optimizer.plan(start_soc, optimizer.CHARGE if gc_state else optimizer.SC, slots,
                            capacity_kwh, optimizer_switch_penalty(), min_soc,
-                           min(GRID_CHARGE_W / 1000.0, capacity_kwh * 0.5), charge_eff, discharge_eff)
+                           min(GRID_CHARGE_W / 1000.0, capacity_kwh / USABLE_CAP_FACTOR * 0.5),
+                           charge_eff, discharge_eff, wear=battery_wear_dkk())
     return {sl['ts']: m for sl, m in zip(slots, modes)}
 
 
@@ -226,8 +227,8 @@ def _simulate_soc(
     gc_state: bool = False,
     neg_state: bool = False,
     min_soc: float = PLAN_MIN_SOC,
-    charge_eff: float = 0.97,
-    discharge_eff: float = 0.97,
+    charge_eff: float = CHARGE_EFF,
+    discharge_eff: float = DISCHARGE_EFF,
     start_ms: int = None,
     opt_modes: dict | None = None,
 ) -> list[dict]:
@@ -274,7 +275,7 @@ def _simulate_soc(
     load_by_ts   = {r['ts_ms']: battery_load_w(r) for r in load_fc if r.get('w') is not None}
     ev_by_ts     = {r['ts_ms']: r['w'] - load_by_ts[r['ts_ms']]
                     for r in load_fc if r.get('w') is not None}
-    max_power_kw = capacity_kwh * 0.5  # C/2 — LUNA2000 rated charge rate heuristic
+    max_power_kw = capacity_kwh / USABLE_CAP_FACTOR * 0.5  # C/2 — LUNA2000 rated charge rate heuristic
 
     # Price lookup: sorted ascending so we can walk a pointer forward
     prices_sorted = sorted(prices, key=lambda p: p['ts']) if prices else []
@@ -545,7 +546,7 @@ def _simulate_soc_with_bands(
         kwargs['opt_modes'] = _optimizer_plan_modes(
             start_soc, capacity_kwh, solar_fc, load_fc, sorted(prices, key=lambda p: p['ts']),
             kwargs.get('gc_state', False), kwargs.get('min_soc', PLAN_MIN_SOC),
-            kwargs.get('charge_eff', 0.97), kwargs.get('discharge_eff', 0.97),
+            kwargs.get('charge_eff', CHARGE_EFF), kwargs.get('discharge_eff', DISCHARGE_EFF),
             kwargs.get('start_ms') or int(time.time() * 1000))
     base = _simulate_soc(start_soc, capacity_kwh, solar_fc, load_fc, **kwargs)
     if not base:
@@ -791,7 +792,7 @@ def _on_data(data: dict):
     # Re-simulate only when the anchor SoC shifts by ≥ 1 % to avoid pushing
     # a jittery prediction line on every 10-s poll.
     soc_val = clean.get('batt_soc')
-    cap_val = clean.get('batt_rated_capacity')
+    cap_val = (clean.get('batt_rated_capacity') or 0.0) * USABLE_CAP_FACTOR
     if (soc_val is not None and cap_val and cap_val > 0
             and _last_solar_forecast and _last_consumption_forecast):
         if not _backfill_done:
@@ -933,6 +934,15 @@ def _merge_cons_bands(records: list[dict], band_src: list[dict]) -> list[dict]:
     return out
 
 
+def _controller_load_fc() -> list[dict]:
+    """The served consumption forecast plus a fresh prediction out to 48 h. The served
+    one ends ~24 h ahead but the optimiser plans 36 h: without the tail it reused the
+    last known slot's load for all later hours (e.g. tomorrow's whole evening peak)."""
+    last = max((r['ts_ms'] for r in _last_consumption_forecast), default=0)
+    return _last_consumption_forecast + [
+        r for r in _consumption_model.predict(time.time(), n_slots=192) if r['ts_ms'] > last]
+
+
 def _save_model_and_regen():
     global _last_consumption_forecast
     try:
@@ -948,7 +958,7 @@ def _save_model_and_regen():
     now_ms = int(time.time() * 1000)
     combined = store.load_consumption_forecast(now_ms - 86_400_000, now_ms + 86_400_000)
     _last_consumption_forecast = _merge_cons_bands(combined or future, _cons_band_predict())
-    _auto_controller.set_consumption_forecast(_last_consumption_forecast)
+    _auto_controller.set_consumption_forecast(_controller_load_fc())
     _push({'type': 'consumption_forecast', 'payload': _last_consumption_forecast})
 
 
@@ -1300,7 +1310,7 @@ async def lifespan(app: FastAPI):
         stored = store.load_consumption_forecast(now_ms - 86_400_000, now_ms + 86_400_000)
         # Bands re-centred on the displayed mean by _merge_cons_bands (DB only keeps 'w')
         _last_consumption_forecast = _merge_cons_bands(stored or future, _cons_band_predict())
-        _auto_controller.set_consumption_forecast(_last_consumption_forecast)
+        _auto_controller.set_consumption_forecast(_controller_load_fc())
 
     # Restore stored power forecast from DB
     global _last_power_forecast

@@ -27,8 +27,9 @@ _SLOT_H = 0.25
 
 def _step(soc: np.ndarray, mode: int, pv_kw: float, load_kw: float, ev_kw: float,
           imp: float, exp: float, cap: float, min_soc: float, pmax: float,
-          chg_eff: float, dis_eff: float) -> tuple[np.ndarray, np.ndarray]:
-    """One 15-min slot for an array of starting SoCs → (next SoC, cost DKK).
+          chg_eff: float, dis_eff: float, wear: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    """One 15-min slot for an array of starting SoCs → (next SoC, cost DKK), the cost
+    including `wear` DKK per kWh discharged.
     The battery serves the house load only (the EV lock leaves EV charging to the
     grid); at a negative export price surplus is curtailed, never sold."""
     head  = np.maximum((100.0 - soc) / 100.0 * cap / chg_eff / _SLOT_H, 0.0)
@@ -45,24 +46,26 @@ def _step(soc: np.ndarray, mode: int, pv_kw: float, load_kw: float, ev_kw: float
         grid = np.maximum(grid, 0.0)
     stored = b * _SLOT_H * np.where(b > 0, chg_eff, 1.0 / dis_eff)
     soc2 = np.clip(soc + stored / cap * 100.0, min_soc, 100.0)
-    cost = np.where(grid > 0, grid * imp, grid * exp) * _SLOT_H
+    cost = (np.where(grid > 0, grid * imp, grid * exp) + wear * np.maximum(-b, 0.0)) * _SLOT_H
     return soc2, cost
 
 
 def plan(soc: float, prev_mode: int, slots: list[dict], cap_kwh: float,
          switch_penalty: float, min_soc: float, pmax_kw: float,
-         chg_eff: float, dis_eff: float, return_soc: bool = False):
+         chg_eff: float, dis_eff: float, return_soc: bool = False,
+         wear: float = 0.0):
     """
     Optimal mode for every slot in `slots` (15-min, ascending; keys pv_w, load_w,
     ev_w, import, export), starting from `soc` with the battery currently in
     `prev_mode`. Returns [] when there is nothing to plan. With return_soc=True,
     returns (modes, socs) where socs[k] is the planned SoC at the END of slot k.
+    `wear` (DKK per kWh discharged) makes a cycle pay for the battery life it uses.
     """
     K = len(slots)
     if K == 0 or cap_kwh <= 0:
         return ([], []) if return_soc else []
     grid_s = np.linspace(min_soc, 100.0, _SOC_STEPS)
-    term = float(np.mean([s['import'] for s in slots])) * dis_eff
+    term = max(0.0, float(np.mean([s['import'] for s in slots])) - wear)
     V = np.tile(-(grid_s - min_soc) / 100.0 * cap_kwh * dis_eff * term, (_N_MODES, 1))
     policy = np.empty((K, _N_MODES, _SOC_STEPS), dtype=np.int8)
     switch = switch_penalty * (np.arange(_N_MODES)[:, None] != np.arange(_N_MODES)[None, :])
@@ -74,7 +77,7 @@ def plan(soc: float, prev_mode: int, slots: list[dict], cap_kwh: float,
         for m in range(_N_MODES):
             s2, cost = _step(grid_s, m, s['pv_w'] / 1000.0, s['load_w'] / 1000.0,
                              s['ev_w'] / 1000.0, s['import'], s['export'],
-                             cap_kwh, min_soc, pmax_kw, chg_eff, dis_eff)
+                             cap_kwh, min_soc, pmax_kw, chg_eff, dis_eff, wear)
             Q[m] = cost + np.interp(s2, grid_s, V[m])
             step_k.append(s2)
         trans.append(step_k)

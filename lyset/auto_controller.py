@@ -111,6 +111,16 @@ def optimizer_switch_penalty() -> float:
         return 0.5
 
 
+def battery_wear_dkk() -> float:
+    """DKK the optimiser charges per kWh discharged, for the battery life it uses, so
+    a cycle must beat losses AND wear. Replay 2026-10-27..12-18: 0.4 cut discharged
+    energy 46 % (3.8 -> 2.1 kWh/day) for 0.47 DKK/day less saving."""
+    try:
+        return max(0.0, float(os.getenv('BATTERY_WEAR_DKK_KWH', '0.4')))
+    except ValueError:
+        return 0.4
+
+
 OPTIMIZER_HORIZON_H = 36
 
 # Control registers the poll reads back, for _apply's re-send-on-mismatch check.
@@ -288,8 +298,11 @@ ARBIT_MIN_EXCESS_KWH = 0.30  # only discharge to grid when at least this much st
 CHARGE_MARGIN_DKK   = 0.15   # the deficit-period import must beat now's loss-adjusted cost by
                              # at least this before pre-charging is worth the round-trip
 CHARGE_HORIZON_H    = 24     # hours ahead to look for price peaks that justify grid charging
-CHARGE_EFF          = 0.97   # round-trip halves used to loss-adjust grid-charge economics
-DISCHARGE_EFF       = 0.97   # (matches _simulate_soc); import_now/(chg·dis) = cost to store & retrieve
+CHARGE_EFF          = 0.93   # round-trip halves used to loss-adjust grid-charge economics
+DISCHARGE_EFF       = 0.93   # (matches _simulate_soc); import_now/(chg·dis) = cost to store & retrieve.
+                             # Measured 2026-10-20..12-19: 4.91 kWh in and 4.24 kWh out per
+                             # 100 % SoC = 86 % round trip (was assumed 94 %) ...
+USABLE_CAP_FACTOR   = 0.91   # ... which also means 100 % SoC stores ~4.56 of the rated 5 kWh
 PLAN_MIN_SOC        = 15.0   # SoC floor for the planners (rules, optimiser, _simulate_soc):
                              # energy below it isn't usable to cover a deficit. 15 %, not
                              # 10, because the self-consumption branch now stops discharging
@@ -653,10 +666,11 @@ class AutoController:
                                 lambda t: self._solar_at((t // 1_800_000 + 1) * 1_800_000),
                                 self._load_at, price_at)
         cap = data.get('batt_rated_capacity') or 5.0
-        modes, socs = optimizer.plan(batt_soc, self._opt_mode, slots, cap, optimizer_switch_penalty(),
+        modes, socs = optimizer.plan(batt_soc, self._opt_mode, slots, cap * USABLE_CAP_FACTOR,
+                                     optimizer_switch_penalty(),
                                      _PLAN_MIN_SOC, min(_GRID_CHARGE_W / 1000.0, cap * 0.5),
                                      _CHARGE_EFF, _DISCHARGE_EFF,
-                                     return_soc=True) if self._load_fc else ([], [])
+                                     return_soc=True, wear=battery_wear_dkk()) if self._load_fc else ([], [])
         self._opt_slot, self._opt_plan = slot, modes
         self._opt_mode = modes[0] if modes else optimizer.SC
         if self._on_plan and modes:
