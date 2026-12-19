@@ -190,6 +190,7 @@ class ModbusWorker(threading.Thread):
                     if result.isError():
                         msg = f'{req.description}: Modbus error {result}'
                         log.warning(msg)
+                        self._write_failed(req)
                         self._on_write_result(False, msg)
                     else:
                         msg = f'{req.description}: OK'
@@ -204,7 +205,14 @@ class ModbusWorker(threading.Thread):
                         continue
                     msg = f'{req.description}: {exc}'
                     log.error(msg)
+                    self._write_failed(req)
                     self._on_write_result(False, msg)
+
+    def _write_failed(self, req: '_WriteRequest'):
+        """Let a failed discharge-limit write (47077) be re-sent on the next poll instead
+        of after _AUTO_REPEAT_MIN_S: a stale 0 W leaves the battery unable to help."""
+        if req.address == 47077:
+            self._last_auto_write.pop(req.address, None)
 
     def _open_tcp(self) -> bool:
         """Open a fresh TCP connection. No callbacks — state management is in _run_loop."""

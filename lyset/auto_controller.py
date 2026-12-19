@@ -25,8 +25,9 @@ Runs every 15 s while enabled and picks ONE action per tick, in priority order:
 
 3. HOLD FOR PEAK (deficit now, import < MAX_HOLD, a slot ≥ HOLD_DELTA pricier
    within HOLD_HORIZON_H h, SoC > MIN_SOC_HOLD)
-   Force-idle (47086=1, 47100=0): cover the cheap current load from grid and
-   save the battery for the peak.  Gated on a deficit — during a surplus the
+   Force-idle (47086=1, 47100=0) with discharge capped at 0 W (47077=0 — the cap
+   is what stops it): cover the cheap current load from grid and save the battery
+   for the peak.  Gated on a deficit — during a surplus the
    battery should keep charging instead of idling.
 
 4. EXPORT ARBITRAGE (export > cheapest future import + ARBIT_MARGIN within
@@ -192,8 +193,8 @@ def ev_lock_enabled() -> bool:
     it detects the EV charger drawing power (charging from PV surplus still
     works — only discharge is blocked). On by default. Independent of
     ev_green_charging() — that flag only affects the export-limit register
-    (47415) via _set_export_limit; the lock's discharge-blocking (forced-idle
-    override, skipping arbitrage) never reads it, and the lock's
+    (47415) via _set_export_limit; the lock's discharge-blocking (47077 cap,
+    forced-idle override, skipping arbitrage) never reads it, and the lock's
     own branches always pass their own export decision explicitly. Toggled
     from Settings → Auto controller; read live so a Settings save applies
     without a restart."""
@@ -1037,14 +1038,20 @@ class AutoController:
         if wm is not None and int(round(wm)) != 2:
             worker.write_u16(47086, 2, 'AutoCtrl: mode=max self-consumption')
 
-    def _ensure_power_limits(self, worker, data: dict):
+    def _ensure_power_limits(self, worker, data: dict, block_discharge: bool = False):
         """
         Keep the battery's max charge / max discharge power (47075 / 47077) at the
-        full rate. These are GLOBAL limits that cap the battery in every mode — a low
+        full rate — or the discharge limit at 0 W while `block_discharge`. These are GLOBAL limits that cap the battery in every mode — a low
         max-discharge-power pins native self-consumption to a trickle (observed:
         −400 W discharge while the deficit was 600 W, ~215 W imported). The forced
         branches used to set them only when forcing; asserting them here makes them
         right in self-consumption too.
+
+        The 0 W limit is what makes a hold hold: forced mode with no command
+        (47086=1, 47100=0, "force IDLE") does NOT stop discharge — the inverter then
+        self-consumes. 2026-10-20..12-19 the battery followed the house load through
+        nearly every hold, and fed the EV at 2.5 kW through the EV lock, until empty.
+        With 47077=0 (Aug-Oct) it stayed at 0 W against an 11 kW load and still charged.
 
         Read-back driven where the SDongle exposes the registers (re-issue only when
         the polled value is wrong); optimistic fallback (state-gated _apply) when they
@@ -1052,7 +1059,7 @@ class AutoController:
         """
         for addr, key, target in (
             (47075, 'max_charge_power',    _BATT_MAX_CHARGE_W),
-            (47077, 'max_discharge_power', _BATT_MAX_DISCHARGE_W),
+            (47077, 'max_discharge_power', 0 if block_discharge else _BATT_MAX_DISCHARGE_W),
         ):
             cur = data.get(key)
             if cur is None:
@@ -1113,6 +1120,7 @@ class AutoController:
         worker.write_u16(47086, 2, 'AutoCtrl OFF: mode=max self-consumption')
         worker.write_u16(47415, _EXPORT_LIMIT_MODE_UNLIMITED,
                          'AutoCtrl OFF: export limit unlimited')
+        worker.write_u32(47077, _BATT_MAX_DISCHARGE_W, 'AutoCtrl OFF: allow full discharge')
 
     def _record(self, cmd: _Cmd):
         # Compare BEFORE overwriting last_mode below. `changed` tells the caller
@@ -1132,6 +1140,17 @@ class AutoController:
             self._on_command(cmd.mode, cmd.detail, changed)
 
     def _decide(self, worker, prices: list, data: dict) -> Optional[_Cmd]:
+        """Pick and apply this tick's mode, then set the power limits to match it."""
+        cmd = self._decide_mode(worker, prices, data)
+        if cmd:
+            # Discharge is blocked while holding and whenever the EV lock is on. Checked
+            # against the read-back every tick, so a lost "back to 2500 W" write (which
+            # left the battery stuck at 0 W on 2026-10-16) is re-sent until it lands.
+            self._ensure_power_limits(worker, data,
+                                      block_discharge=cmd.mode == 'hold_battery' or self.ev_locked)
+        return cmd
+
+    def _decide_mode(self, worker, prices: list, data: dict) -> Optional[_Cmd]:
         self._readback = data
         now_ms = int(time.time() * 1000)
 
@@ -1225,13 +1244,6 @@ class AutoController:
         self._tick += 1
         if self._tick % self._RESYNC_EVERY == 0:
             self._applied.clear()
-
-        # Keep the battery's max charge/discharge power at the full rate in every mode
-        # (a low max-discharge-power pins native self-consumption to a trickle). The EV
-        # lock no longer caps discharge at 0 W here: its forced idle already stops
-        # discharging, and on 2026-10-16 a lost "restore to 2500 W" write left the
-        # battery unable to discharge for hours after the lock released.
-        self._ensure_power_limits(worker, data)
 
         # Grid export limitation (47415) is decided PER BRANCH below, each calling
         # _set_export_limit exactly once before returning — so at most one export
