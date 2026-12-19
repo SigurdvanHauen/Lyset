@@ -144,16 +144,16 @@ SCHEMA: list[dict] = [
         ],
     },
     {
-        'group': 'Dashboard',
+        'group': 'Log page',
         'note': 'Applies as soon as you save.',
         'fields': [
             {'key': 'CONN_HISTORY_ENABLED', 'label': 'Show connection history', 'type': 'bool',
-             'default': '1', 'help': 'Bar at the top of the dashboard showing when Lyset was and '
+             'default': '1', 'help': 'Bar at the top of the Log page showing when Lyset was and '
              'wasn\'t receiving data from the inverter. Built from the stored poll history, so it '
              'reaches back as far as that history goes.'},
             {'key': 'CONN_HISTORY_HOURS', 'label': 'Connection history span (hours)', 'type': 'number',
              'default': '12', 'min': 1, 'max': 48, 'step': 1,
-             'help': 'Time span the bar shows when the dashboard opens — whole hours, 1 to 48. '
+             'help': 'Time span the bar shows when Lyset is opened — whole hours, 1 to 48. '
              'Drag the bar or use ‹ › to scroll back in time.'},
         ],
     },
