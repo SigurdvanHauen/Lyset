@@ -3905,7 +3905,7 @@ async function updateSavingsOverviewCards() {
 }
 
 // PV payback / ROI entity card. Estimated break-even from the configured system
-// cost + install date and the measured average daily savings.
+// cost + install date and a per-calendar-month savings model (see /api/roi).
 async function updateRoiCard() {
   const mainEl = document.getElementById('plan-roi-main');
   const subEl  = document.getElementById('plan-roi-sub');
@@ -3926,7 +3926,11 @@ async function updateRoiCard() {
     subEl.innerHTML = 'Set system cost &amp; installation date in Settings → PV system.';
     return;
   }
-  const rate = `avg ${j.avg_daily.toFixed(2)} DKK/day over ${j.measured_days} d measured`;
+  const rate = `≈ ${fmtDKK(j.annual_saving || 0)}/year (season-adjusted, ${j.measured_days} d measured)`;
+  // Hover: the expected saving per day for each calendar month and where it came from.
+  const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  subEl.title = (j.monthly || []).map(m =>
+    `${MON[m.month - 1]}: ${m.dkk_per_day.toFixed(1)} DKK/day (${m.source})`).join('\n');
   if (j.status === 'never') {
     mainEl.textContent = 'n/a';
     subEl.innerHTML = `Average daily savings ≤ 0 so far — can't project payback yet.<br>${rate}`;

@@ -84,6 +84,13 @@ def _get_con() -> sqlite3.Connection:
             'CREATE INDEX IF NOT EXISTS idx_auto_commands_ts ON auto_commands (ts)'
         )
         _con.execute(
+            # Measured DKK saved per complete local day (vs. buying all consumption
+            # from the grid). Kept forever — unlike the raw polls, which are pruned
+            # after the NAS backup — so the payback estimate can see every season.
+            'CREATE TABLE IF NOT EXISTS daily_savings '
+            '(date TEXT PRIMARY KEY, saved_dkk REAL, slots INTEGER)'
+        )
+        _con.execute(
             # The optimiser's plan per 15-min slot (mode 'sc'|'hold'|'charge', planned
             # SoC at the slot's end). Each re-plan replaces the current slot onward, so
             # a past slot keeps the LAST plan made for it — what Lyset meant to do when
@@ -518,6 +525,24 @@ def load_auto_commands(from_ts: float) -> list[dict]:
             (from_ts,),
         ).fetchall()
     return [{'ts': ts, 'mode': mode, 'detail': detail} for ts, mode, detail in rows]
+
+
+def save_daily_savings(rows: list[tuple[str, float, int]]):
+    """Insert or replace (date 'YYYY-MM-DD', saved_dkk, 15-min slots measured) rows."""
+    if not rows:
+        return
+    with _lock:
+        con = _get_con()
+        con.executemany('INSERT OR REPLACE INTO daily_savings VALUES (?, ?, ?)', rows)
+        con.commit()
+
+
+def load_daily_savings() -> list[dict]:
+    """All stored daily savings, oldest first."""
+    with _lock:
+        rows = _get_con().execute(
+            'SELECT date, saved_dkk, slots FROM daily_savings ORDER BY date').fetchall()
+    return [{'date': d, 'saved_dkk': s, 'slots': n} for d, s, n in rows]
 
 
 def save_auto_plan(rows: list[dict], planned_at: float):

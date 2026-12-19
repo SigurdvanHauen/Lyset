@@ -2167,27 +2167,6 @@ async def api_savings_buckets(period: str = 'week'):
             'actual_total': actual_total, 'predicted_total': pred_total}
 
 
-def _total_actual_savings(from_s: int, to_s: int, step_s: int = 900) -> float:
-    """Total measured DKK saved over [from_s, to_s), summed from the 15-min
-    SQL-averaged polls priced against the stored import/export rates. Lighter than
-    _savings_steps — no forecast lookups, and it visits only the buckets that exist
-    (so downtime gaps contribute nothing)."""
-    actual_map = store.load_power_avg_buckets(from_s, to_s, step_s)
-    if not actual_map:
-        return 0.0
-    prices = store.load_prices(from_s * 1000 - 3_600_000, to_s * 1000 + 3_600_000)
-    imp_at = _step_lookup([(p['ts'], p['import']) for p in prices], 2 * 3_600_000)
-    exp_at = _step_lookup([(p['ts'], p['export']) for p in prices], 2 * 3_600_000)
-    hours  = step_s / 3600.0
-    total  = 0.0
-    for ms, (load, grid) in actual_map.items():
-        imp = imp_at(ms)
-        if imp is None:
-            continue
-        total += _saving_increment(load, grid, imp, exp_at(ms), hours)
-    return total
-
-
 def _ymd_between(d0, d1):
     """Calendar (years, months, days) from date d0 to date d1.
 
@@ -2209,14 +2188,124 @@ def _ymd_between(d0, d1):
     return years, months, days
 
 
+# Typical share of a year's PV yield per calendar month for a Danish roof
+# (PVGIS-style, ~55° N). Only used for months with no measured yield yet.
+_MONTH_PV_SHARE = [2.2, 4.1, 7.9, 11.4, 13.3, 13.0, 13.2, 11.6, 9.0, 6.3, 2.6, 1.6]
+# Prior for the savings-vs-yield slope (DKK saved per kWh of PV), fitted on this
+# site over 2026-08..12 (≈ 2.2 DKK + 1.27 DKK/kWh). With only one season of data
+# (the server keeps ~60 days of polls) a free fit swung from 1.0 to 2.3 DKK/kWh
+# and the payback with it; the prior holds the slope until the measured yields
+# span enough range (its weight equals ~30 days spread ±8 kWh around their mean).
+_SAVINGS_SLOPE_PRIOR  = 1.25
+_SAVINGS_PRIOR_WEIGHT = 2000.0   # kWh², compared with Σ(yield − mean)²
+_SAVINGS_MIN_SLOTS = 80        # of 96 quarter-hours: a day needs this many to count
+_MONTH_MIN_DAYS    = 10        # days a calendar month needs before its own average is used
+_savings_updated_at = 0.0
+
+
+def _update_daily_savings(force: bool = False):
+    """Store the measured savings of every complete past day the polls still cover
+    and the daily_savings table lacks. Throttled to once an hour. Blocking."""
+    global _savings_updated_at
+    if not force and time.time() - _savings_updated_at < 3600:
+        return
+    _savings_updated_at = time.time()
+    rng = store.poll_ts_range()
+    if not rng:
+        return
+    have  = {r['date'] for r in store.load_daily_savings()}
+    today = datetime.now(_TZ_LOCAL).date()
+    first = datetime.fromtimestamp(rng[0], _TZ_LOCAL).date()
+    days  = [first + timedelta(days=i) for i in range((today - first).days)]
+    days  = [d for d in days if d.isoformat() not in have]
+    if not days:
+        return
+    midnight = lambda d: int(datetime(d.year, d.month, d.day, tzinfo=_TZ_LOCAL).timestamp())
+    from_s, to_s = midnight(days[0]), midnight(today)
+    buckets = store.load_power_avg_buckets(from_s, to_s, 900)
+    prices  = store.load_prices(from_s * 1000 - 3_600_000, to_s * 1000 + 3_600_000)
+    imp_at  = _step_lookup([(p['ts'], p['import']) for p in prices], 2 * 3_600_000)
+    exp_at  = _step_lookup([(p['ts'], p['export']) for p in prices], 2 * 3_600_000)
+    acc: dict[str, list] = {}
+    for ms, (load, grid) in buckets.items():
+        d = datetime.fromtimestamp(ms / 1000, _TZ_LOCAL).date().isoformat()
+        imp = imp_at(ms)
+        if d in have or imp is None:
+            continue
+        a = acc.setdefault(d, [0.0, 0])
+        a[0] += _saving_increment(load, grid, imp, exp_at(ms), 0.25)
+        a[1] += 1
+    rows = [(d, round(v, 3), n) for d, (v, n) in acc.items() if n >= _SAVINGS_MIN_SLOTS]
+    store.save_daily_savings(rows)
+    if rows:
+        log.info('Savings: stored %d new day(s) of measured savings', len(rows))
+
+
+def _seasonal_savings_model(today) -> dict:
+    """Expected DKK saved per day for each calendar month.
+
+    A month with >= _MONTH_MIN_DAYS measured days uses their average. Any other
+    month is estimated from its expected PV yield through a straight-line fit of
+    daily savings vs. daily yield over all days that have both (2026-08..12:
+    ~2.2 DKK + 1.27 DKK per kWh, R² 0.62). Expected yield = the month's measured
+    daily yield, or for months never measured, _MONTH_PV_SHARE scaled to the
+    measured months. Blocking."""
+    sav = {r['date']: r['saved_dkk'] for r in store.load_daily_savings()
+           if r['slots'] >= _SAVINGS_MIN_SLOTS}
+    sol = {r['date']: r['yield_kwh'] for r in store.load_daily_solar(days=4000)
+           if r['yield_kwh'] is not None and r['date'] < today.isoformat()}
+    dim = [31, 28.25, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+    by_month: dict[int, list] = {}
+    for d, y in sol.items():
+        by_month.setdefault(int(d[5:7]), []).append(y)
+    obs = {m: sum(v) / len(v) for m, v in by_month.items() if len(v) >= _MONTH_MIN_DAYS}
+    yld = None
+    if obs:
+        scale = (sum(obs[m] * dim[m - 1] for m in obs)
+                 / sum(_MONTH_PV_SHARE[m - 1] for m in obs))
+        yld = [obs.get(m, scale * _MONTH_PV_SHARE[m - 1] / dim[m - 1]) for m in range(1, 13)]
+
+    pairs = [(sol[d], v) for d, v in sav.items() if d in sol]
+    fit = None
+    if len(pairs) >= 7:
+        my  = sum(y for y, _ in pairs) / len(pairs)
+        ms  = sum(v for _, v in pairs) / len(pairs)
+        sxx = sum((y - my) ** 2 for y, _ in pairs)
+        sxy = sum((y - my) * (v - ms) for y, v in pairs)
+        slope = max(0.0, (sxy + _SAVINGS_PRIOR_WEIGHT * _SAVINGS_SLOPE_PRIOR)
+                         / (sxx + _SAVINGS_PRIOR_WEIGHT))
+        fit = (ms - slope * my, slope)
+    overall = sum(sav.values()) / len(sav) if sav else None
+
+    per_day, source = [], []
+    for m in range(1, 13):
+        days_m = [(d, v) for d, v in sav.items() if int(d[5:7]) == m]
+        if len(days_m) >= _MONTH_MIN_DAYS:
+            v_m = sum(v for _, v in days_m) / len(days_m)
+            ys  = [sol[d] for d, _ in days_m if d in sol]
+            if fit and yld and ys:
+                # A partly measured month (e.g. only its dark last third) is moved to
+                # the whole month's expected yield along the fitted slope.
+                v_m += fit[1] * (yld[m - 1] - sum(ys) / len(ys))
+            per_day.append(v_m); source.append('measured')
+        elif fit and yld:
+            per_day.append(fit[0] + fit[1] * yld[m - 1]); source.append('estimated')
+        else:
+            per_day.append(overall); source.append('average')
+    return {'per_day': per_day, 'source': source, 'yield': yld, 'fit': fit,
+            'sav': sav, 'sol': sol}
+
+
 @app.get('/api/roi')
 async def api_roi():
-    """Payback / ROI estimate for the PV system.
+    """Payback / ROI estimate for the PV system, season-adjusted.
 
-    Uses the total measured savings so far to derive an average DKK/day rate, then
-    projects when cumulative savings recoup the configured system cost, counting
-    from the installation date. Everything is an estimate — the rate is whatever
-    the (short) measured history has averaged, extrapolated forward."""
+    Saved so far = measured daily savings where stored, otherwise an estimate from
+    that day's PV yield (or its month's typical saving). Break-even walks forward
+    day by day with each calendar month's expected saving (_seasonal_savings_model),
+    so a sunny summer or a dark winter no longer swings the projection — the old
+    estimate extrapolated the average of whatever ~60 days of polls were stored."""
     settings = config.read_settings()
     cost_raw    = (settings.get('PV_SYSTEM_COST') or '').strip()
     install_raw = (settings.get('PV_INSTALL_DATE') or '').strip()
@@ -2234,53 +2323,77 @@ async def api_roi():
     if not cost or cost <= 0 or install_date is None:
         return {'configured': False}
 
-    now_local = datetime.now(_TZ_LOCAL)
-    today = now_local.date()
+    today = datetime.now(_TZ_LOCAL).date()
     days_since_install = max((today - install_date).days, 0)
 
-    rng = await asyncio.get_running_loop().run_in_executor(None, store.poll_ts_range)
-    now_s = time.time()
+    def _model():
+        _update_daily_savings()
+        return _seasonal_savings_model(today)
 
-    def _rate():
-        if not rng:
-            return 0.0, 0.0
-        earliest_s = rng[0]
-        total = _total_actual_savings(int(earliest_s), int(now_s))
-        span_days = max((now_s - earliest_s) / 86400.0, 0.5)
-        return total, span_days
+    mdl = await asyncio.get_running_loop().run_in_executor(None, _model)
+    per_day, sav, sol, fit = mdl['per_day'], mdl['sav'], mdl['sol'], mdl['fit']
+    if any(v is None for v in per_day):
+        return {'configured': True, 'cost': round(cost, 2), 'install_date': install_date.isoformat(),
+                'days_since_install': days_since_install, 'status': 'never',
+                'avg_daily': 0.0, 'annual_saving': 0.0, 'est_saved': 0.0, 'recouped_pct': 0.0,
+                'measured_days': 0, 'monthly': [], 'break_even_date': None, 'ymd': None}
 
-    total_saved, span_days = await asyncio.get_running_loop().run_in_executor(None, _rate)
-    avg_daily = (total_saved / span_days) if span_days else 0.0
+    # Saved since installation: measured, else from the day's yield, else the month.
+    est_saved = 0.0
+    for i in range(days_since_install):
+        d = install_date + timedelta(days=i)
+        k = d.isoformat()
+        if k in sav:
+            est_saved += sav[k]
+        elif fit and k in sol:
+            est_saved += fit[0] + fit[1] * sol[k]
+        else:
+            est_saved += per_day[d.month - 1]
 
-    est_saved = avg_daily * days_since_install
-    recouped_pct = (est_saved / cost * 100.0) if cost else 0.0
-
+    dim = [31, 28.25, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    annual = sum(v * n for v, n in zip(per_day, dim))
     result = {
         'configured': True,
+        'season_adjusted': True,
         'cost': round(cost, 2),
         'install_date': install_date.isoformat(),
         'days_since_install': days_since_install,
-        'avg_daily': round(avg_daily, 4),
+        'avg_daily': round(annual / 365.25, 4),
+        'annual_saving': round(annual, 0),
         'est_saved': round(est_saved, 2),
-        'recouped_pct': round(recouped_pct, 1),
-        'measured_days': round(span_days, 1),
+        'recouped_pct': round(est_saved / cost * 100.0, 1),
+        'measured_days': len(sav),
+        'monthly': [{'month': m + 1, 'dkk_per_day': round(v, 2), 'source': s}
+                    for m, (v, s) in enumerate(zip(per_day, mdl['source']))],
     }
 
-    if avg_daily <= 0:
+    if est_saved >= cost:
+        # Walk back to the day the running total crossed the cost.
+        run, be = 0.0, today
+        for i in range(days_since_install):
+            d = install_date + timedelta(days=i)
+            k = d.isoformat()
+            run += (sav[k] if k in sav else
+                    fit[0] + fit[1] * sol[k] if fit and k in sol else per_day[d.month - 1])
+            if run >= cost:
+                be = d
+                break
+        result.update(status='reached', break_even_date=be.isoformat(),
+                      ymd=dict(zip(('years', 'months', 'days'), _ymd_between(be, today))))
+        return result
+    if annual <= 0:
         result.update(status='never', break_even_date=None, ymd=None)
         return result
 
-    total_days = cost / avg_daily
-    break_even_date = install_date + timedelta(days=round(total_days))
-    result['break_even_date'] = break_even_date.isoformat()
-    if break_even_date <= today:
-        result['status'] = 'reached'
-        result['ymd'] = dict(zip(('years', 'months', 'days'),
-                                 _ymd_between(break_even_date, today)))
-    else:
-        result['status'] = 'projected'
-        result['ymd'] = dict(zip(('years', 'months', 'days'),
-                                 _ymd_between(today, break_even_date)))
+    run, d = est_saved, today
+    while run < cost and d < today + timedelta(days=365 * 60):
+        run += per_day[d.month - 1]
+        d += timedelta(days=1)
+    if run < cost:
+        result.update(status='never', break_even_date=None, ymd=None)
+        return result
+    result.update(status='projected', break_even_date=d.isoformat(),
+                  ymd=dict(zip(('years', 'months', 'days'), _ymd_between(today, d))))
     return result
 
 
