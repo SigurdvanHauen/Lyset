@@ -288,8 +288,26 @@ CHARGE_MARGIN_DKK   = 0.15   # the deficit-period import must beat now's loss-ad
 CHARGE_HORIZON_H    = 24     # hours ahead to look for price peaks that justify grid charging
 CHARGE_EFF          = 0.97   # round-trip halves used to loss-adjust grid-charge economics
 DISCHARGE_EFF       = 0.97   # (matches _simulate_soc); import_now/(chg·dis) = cost to store & retrieve
-PLAN_MIN_SOC        = 10.0   # SoC floor for the grid-charge forward sim (matches _simulate_soc);
-                             # energy below it isn't usable to cover a deficit
+PLAN_MIN_SOC        = 15.0   # SoC floor for the planners (rules, optimiser, _simulate_soc):
+                             # energy below it isn't usable to cover a deficit. 15 %, not
+                             # 10, because the self-consumption branch now stops discharging
+                             # here (AWAKE_MIN_SOC) — see there for why.
+AWAKE_MIN_SOC       = PLAN_MIN_SOC  # deficit self-consumption force-idles the battery at/below
+                             # this. Left to drain to the 4-5 % floor the LUNA2000 goes to
+                             # sleep and ignores a forced grid charge until PV wakes it:
+                             # 20 Oct-19 Dec 2026, every night charge started at 4-5 % SoC
+                             # drew 0 W until ~08:00 (550 of 927 charge slots did nothing),
+                             # every one started at >= 12 % charged at once at 2500 W.
+                             # Only applies while a NIGHT grid charge is planned within
+                             # AWAKE_LOOKAHEAD_H (see _night_charge_planned): otherwise the
+                             # pack may drain to 5 % as before. A charge with PV present
+                             # works even from 5 % — the sun wakes the battery.
+AWAKE_RELEASE_SOC   = AWAKE_MIN_SOC + 2.0  # once idled, discharge again only above this
+                             # (hysteresis — SoC hovering at the floor mustn't flip modes)
+AWAKE_LOOKAHEAD_H   = 12     # a night charge this far ahead justifies keeping the pack awake
+AWAKE_NIGHT_PV_W    = 50.0   # a planned charge slot with forecast PV below this is "night"
+CHARGE_RESPONSE_W   = 200.0  # a forced charge drawing less than this is "not responding"
+CHARGE_STALL_S      = 1800.0 # ... and after this long it is reported as stalled
 GRID_CHARGE_MIN_KWH = 0.20   # ignore trivial shortfalls so a near-covered pack doesn't trickle-chatter
 HOLD_DELTA_DKK      = 0.80   # hold battery if a future slot is at least this much more expensive
 HOLD_HORIZON_H      = 6      # hours ahead to scan for an expensive upcoming slot
@@ -323,7 +341,10 @@ _FORCED_PERIOD_MIN      = 30    # duration sent with every forced charge/dischar
                                 # update had 47083=0, so each 'force CHARGE' was accepted and ended
                                 # at once. Renewed every 15-min slot while forcing; if Lyset stops,
                                 # the inverter falls back by itself within 30 min.
-FULL_SOC                = 99.0  # at/above this an optimiser CHARGE is executed as HOLD: its
+FULL_SOC                = 98.0  # at/above this an optimiser CHARGE is executed as HOLD: its
+                                # (98, not 99: the pack tops out at 98.7-99.2 %, so at 99 a
+                                # full pack kept getting 15-min forced-charge blocks —
+                                # dozens a night on 2026-11-13/14 and 12-15.)
                                 # physics can't add energy to a full pack, so CHARGE there
                                 # means "keep it full". Run as a real charge it alternated
                                 # charge / self-consumption every slot (2026-10-21: 6 flips in
@@ -467,6 +488,9 @@ class AutoController:
                                                        # bounds how long it may be reused
         self._sc_surplus:     bool            = False  # debounced branch-5 state
         self._sc_streak:      int             = 0      # ticks disagreeing with it
+        self._awake_idle:     bool            = False  # deficit branch idling at AWAKE_MIN_SOC
+        self._chg_since:      Optional[float] = None   # time.time() a forced charge last drew power
+        self._chg_warned:     bool            = False  # stall already logged this charge
         self._applied:        dict[int, int]  = {}     # addr → last value written
         self._tick:           int             = 0
         self._solar_fc:       list[dict]      = []     # latest Solcast forecast
@@ -690,6 +714,47 @@ class AutoController:
         return total
 
     # ── State-gated register writes ───────────────────────────────────────────
+
+    def _night_charge_planned(self, now_ms: int) -> bool:
+        """Whether a grid charge is planned at night (forecast PV < AWAKE_NIGHT_PV_W)
+        within AWAKE_LOOKAHEAD_H — the case where a sleeping battery would ignore it.
+        Optimiser: read from its current plan. Rule-based grid charging has no
+        schedule to look at, so with it on this is always True (keep the pack awake);
+        with neither on, nothing will grid-charge and the pack may drain fully."""
+        if not optimizer_enabled():
+            return grid_charge_enabled()
+        if self._opt_slot is None:
+            return False
+        end_ms = now_ms + AWAKE_LOOKAHEAD_H * 3_600_000
+        for i, m in enumerate(self._opt_plan):
+            t = self._opt_slot + i * 900_000
+            if t > end_ms:
+                break
+            if (m == optimizer.CHARGE and t + 900_000 > now_ms
+                    and self._solar_at((t // 1_800_000 + 1) * 1_800_000) < AWAKE_NIGHT_PV_W):
+                return True
+        return False
+
+    def _charge_stall_note(self, batt_w: float, batt_soc: float) -> str:
+        """Call on every tick a forced grid charge is commanded, BEFORE setting
+        _grid_charging. Returns '' while the battery responds, or a note for the
+        command detail once it has drawn < CHARGE_RESPONSE_W for CHARGE_STALL_S (a
+        sleeping battery — see AWAKE_MIN_SOC). Logged as a warning once per stall."""
+        now = time.time()
+        if not self._grid_charging or self._chg_since is None:
+            self._chg_since, self._chg_warned = now, False   # a new charge block
+        if batt_w >= CHARGE_RESPONSE_W or batt_soc >= FULL_SOC:
+            self._chg_since, self._chg_warned = now, False
+            return ''
+        stalled_s = now - self._chg_since
+        if stalled_s < CHARGE_STALL_S:
+            return ''
+        if not self._chg_warned:
+            self._chg_warned = True
+            log.warning('AutoCtrl: forced grid charge NOT responding — battery at %.0f W for '
+                        '%.0f min at SoC %.0f%% (asleep?)', batt_w, stalled_s / 60, batt_soc)
+        return (f' — NOT CHARGING: battery {batt_w:.0f} W for {stalled_s / 60:.0f} min '
+                f'(battery asleep?)')
 
     def _forced(self, cmd: int, label: str) -> list[tuple]:
         """_apply() registers that start a forced charge (1) or discharge (2): duration
@@ -1184,6 +1249,7 @@ class AutoController:
             if mode == optimizer.CHARGE and batt_soc >= FULL_SOC:
                 mode = optimizer.HOLD
             if mode == optimizer.CHARGE and not ev_lock_active:
+                stall = self._charge_stall_note(batt_w, batt_soc)
                 self._grid_charging = True
                 self._set_export_limit(worker, False, data)
                 self._apply(worker, [
@@ -1194,7 +1260,7 @@ class AutoController:
                 ])
                 return _Cmd(mode='grid_charge', detail=(
                     f'Optimiser: charging {_GRID_CHARGE_W} W now at {import_dkk:.3f} DKK '
-                    f'(SoC {batt_soc:.0f}%) — cheapest plan over the forecast horizon'))
+                    f'(SoC {batt_soc:.0f}%) — cheapest plan over the forecast horizon{stall}'))
             self._grid_charging = False
             if mode == optimizer.HOLD:
                 self._set_export_limit(worker, False, data)
@@ -1255,6 +1321,7 @@ class AutoController:
                 import_dkk <= self._gc_floor_price + _CHARGE_MARGIN_DKK
             room = batt_soc < _GRID_CHARGE_TARGET_MAX - _GRID_CHARGE_RESTART_GAP
             if want and (self._grid_charging or (price_ok and not_dearer and room)):
+                stall = self._charge_stall_note(batt_w, batt_soc)
                 self._grid_charging = True
                 self._gc_floor_price = (import_dkk if self._gc_floor_price is None
                                         else min(self._gc_floor_price, import_dkk))
@@ -1267,7 +1334,7 @@ class AutoController:
                 ])
                 detail = (f'Grid charging {_GRID_CHARGE_W} W to {target_soc:.0f}% — '
                           f'{shortfall_kwh:.1f} kWh deficit ahead priced over '
-                          f'{import_dkk:.3f} DKK (SoC {batt_soc:.0f}%)')
+                          f'{import_dkk:.3f} DKK (SoC {batt_soc:.0f}%){stall}')
                 return _Cmd(mode='grid_charge', detail=detail)
             self._grid_charging = False
             if want and not (price_ok and not_dearer):
@@ -1429,9 +1496,28 @@ class AutoController:
                       f'(PV {pv_w:.0f} W, load {house_load:.0f} W, '
                       f'deficit {surplus_w:+.0f} W, SoC {batt_soc:.1f}%)')
             return _Cmd(mode='ev_locked', detail=detail)
+        # Keep the battery awake for a planned night charge: stop discharging at
+        # AWAKE_MIN_SOC instead of letting native self-consumption drain it to the 4-5 %
+        # floor, where it falls asleep and the night's grid charge then does nothing
+        # (see AWAKE_MIN_SOC). Without a night charge ahead it drains fully as before.
+        # Forced idle, so the grid covers the load; zero-export stays on (nothing to
+        # export in a deficit, and it saves a 47415 rewrite when discharge resumes).
+        floor = AWAKE_RELEASE_SOC if self._awake_idle else AWAKE_MIN_SOC
+        self._awake_idle = batt_soc <= floor and self._night_charge_planned(now_ms)
+        if self._awake_idle:
+            self._set_export_limit(worker, True, data)
+            self._apply(worker, [
+                (16, 47087, 0, 'AutoCtrl: grid charge OFF'),
+                (16, 47086, 1, 'AutoCtrl: mode=forced'),
+                (16, 47100, 0, 'AutoCtrl: force IDLE (keep battery awake)'),
+            ])
+            detail = (f'Self-consumption: battery idle at {batt_soc:.1f}% floor (≤{floor:.0f}%) '
+                      f'so it stays awake for the planned night grid charge; grid covers load '
+                      f'(PV {pv_w:.0f} W, load {house_load:.0f} W, deficit {surplus_w:+.0f} W)')
+            return _Cmd(mode='hold_battery', detail=detail)
         self._set_export_limit(worker, True, data)        # mode 5: zero export limitation
         self._set_self_consumption(worker, data)
-        who = 'battery covers load' if batt_soc > 6.0 else 'battery empty, grid covers load'
+        who ='battery covers load' if batt_soc > 6.0 else 'battery empty, grid covers load'
         detail = (f'Self-consumption: zero-export, {who} (mode 2 + APC 5) '
                   f'(PV {pv_w:.0f} W, load {house_load:.0f} W, '
                   f'deficit {surplus_w:+.0f} W, SoC {batt_soc:.1f}%)')

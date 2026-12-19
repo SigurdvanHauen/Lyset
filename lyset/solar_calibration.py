@@ -49,6 +49,9 @@ FACTOR_MIN   = 0.25    # hard clamp on the learned factor
 FACTOR_MAX   = 2.0
 RATIO_MIN    = 0.2     # clamp on a single observation so one freak slot
 RATIO_MAX    = 3.0     # (inverter offline, snow) can't jerk the factor
+STATE_VERSION = 2      # bump to discard saved factors. v2 (2026-12-19): the actuals now
+                       # come from total PV — v1 factors were learned from per-string reads
+                       # that were mostly missing, and were stuck at ~1.5× at midday.
 
 
 class SolarCalibration:
@@ -132,6 +135,7 @@ class SolarCalibration:
 
     def state(self) -> dict:
         return {
+            'version': STATE_VERSION,
             'factors': [round(f, 3) for f in self.factors],
             'counts':  list(self.counts),
             'learned_until_ms': self.learned_until_ms,
@@ -145,6 +149,11 @@ class SolarCalibration:
     @classmethod
     def load(cls, path: Path) -> 'SolarCalibration':
         d = json.loads(path.read_text())
+        if d.get('version') != STATE_VERSION:
+            # The caller logs this and starts uncalibrated; the next learning pass
+            # relearns from the last 7 days of stored forecasts.
+            raise ValueError(f'calibration state v{d.get("version", 1)} is stale '
+                             f'(now v{STATE_VERSION}) — discarded')
         c = cls()
         factors = d.get('factors')
         counts  = d.get('counts')

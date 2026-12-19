@@ -225,7 +225,7 @@ def _simulate_soc(
     prices: list[dict] | None = None,
     gc_state: bool = False,
     neg_state: bool = False,
-    min_soc: float = 10.0,
+    min_soc: float = PLAN_MIN_SOC,
     charge_eff: float = 0.97,
     discharge_eff: float = 0.97,
     start_ms: int = None,
@@ -544,7 +544,7 @@ def _simulate_soc_with_bands(
     if prices and solar_fc and capacity_kwh > 0 and optimizer_enabled():
         kwargs['opt_modes'] = _optimizer_plan_modes(
             start_soc, capacity_kwh, solar_fc, load_fc, sorted(prices, key=lambda p: p['ts']),
-            kwargs.get('gc_state', False), kwargs.get('min_soc', 10.0),
+            kwargs.get('gc_state', False), kwargs.get('min_soc', PLAN_MIN_SOC),
             kwargs.get('charge_eff', 0.97), kwargs.get('discharge_eff', 0.97),
             kwargs.get('start_ms') or int(time.time() * 1000))
     base = _simulate_soc(start_soc, capacity_kwh, solar_fc, load_fc, **kwargs)

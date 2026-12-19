@@ -651,8 +651,15 @@ def load_power_avg_buckets(from_ts: float, to_ts: float,
 
 def load_pv_avg_by_period_end(from_ts: float, to_ts: float,
                               min_samples: int = 20) -> dict[int, float]:
-    """Average actual PV power (pv1_power + pv2_power, W) per 30-min period,
-    keyed by period_end UTC ms to align with Solcast forecast records.
+    """Average actual PV power (W) per 30-min period, keyed by period_end UTC ms
+    to align with Solcast forecast records.
+
+    Reads total PV ('pv_power', register 32064). It used to sum the per-string
+    registers, which time out on ~65 % of polls over the Wi-Fi dongle: only 54 of
+    655 midday buckets (2026-10-20..12-19) reached min_samples, so the calibration
+    starved and kept summer factors (~1.5× at noon vs a true ~1.0×) — and a poll
+    with one string missing counted as half the PV. The string sum is now only a
+    fallback for polls without pv_power, and only when both strings are present.
 
     Used by the solar-forecast calibration. Buckets with fewer than min_samples
     polls (downtime, restarts) are dropped — a half-empty bucket biases the
@@ -663,16 +670,15 @@ def load_pv_avg_by_period_end(from_ts: float, to_ts: float,
     """
     with _lock:
         rows = _get_con().execute(
-            'SELECT CAST(ts / 1800 AS INTEGER) AS b, '
-            '       AVG(COALESCE(json_extract(data, "$.pv1_power"), 0) '
-            '         + COALESCE(json_extract(data, "$.pv2_power"), 0)), '
-            '       COUNT(*), '
-            '       AVG(json_extract(data, "$.active_power_mode") = 5 '
-            '           AND json_extract(data, "$.batt_soc") >= 97) '
-            'FROM polls WHERE ts >= ? AND ts < ? '
-            '  AND (json_extract(data, "$.pv1_power") IS NOT NULL '
-            '    OR json_extract(data, "$.pv2_power") IS NOT NULL) '
-            'GROUP BY b',
+            'SELECT b, AVG(pv), COUNT(*), AVG(clip) FROM ('
+            '  SELECT CAST(ts / 1800 AS INTEGER) AS b, '
+            '         COALESCE(json_extract(data, "$.pv_power"), '
+            '                  json_extract(data, "$.pv1_power") '
+            '                + json_extract(data, "$.pv2_power")) AS pv, '
+            '         (json_extract(data, "$.active_power_mode") = 5 '
+            '          AND json_extract(data, "$.batt_soc") >= 97) AS clip '
+            '  FROM polls WHERE ts >= ? AND ts < ?'
+            ') WHERE pv IS NOT NULL GROUP BY b',
             (from_ts, to_ts),
         ).fetchall()
     return {(int(b) + 1) * 1800 * 1000: pv for b, pv, n, clipped in rows
