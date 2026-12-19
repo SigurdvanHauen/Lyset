@@ -47,7 +47,7 @@ from .ev_charger import EVChargerWorker, worker_from_env as ev_charger_from_env
 from .nas_backup import NasBackupWorker, worker_from_env as nas_backup_from_env
 from .auto_controller import (
     AutoController, arbitrage_enabled, arbitrage_min_gain, battery_load_w, grid_charge_enabled,
-    optimizer_enabled, optimizer_switch_penalty, battery_wear_dkk, USABLE_CAP_FACTOR, optimizer_slots, FULL_SOC,
+    optimizer_enabled, optimizer_switch_penalty, battery_wear_dkk, USABLE_CAP_FACTOR, optimizer_slots, plan_end_ms, FULL_SOC,
     NEGATIVE_EXPORT_DKK, EXPORT_RESUME_DKK, CHEAP_IMPORT_DKK,
     GRID_CHARGE_W, GRID_CHARGE_TARGET_MAX, GRID_CHARGE_RESTART_GAP,
     FORCE_CHARGE_SOC_MAX, MAX_FORCE_CHARGE_W,
@@ -200,7 +200,8 @@ def _price_at(prices_sorted: list[dict], ts_ms: int) -> float | None:
 
 def _optimizer_plan_modes(start_soc, capacity_kwh, solar_fc, load_fc, prices_sorted, gc_state,
                           min_soc, charge_eff, discharge_eff, cutoff_ms) -> dict:
-    """One optimiser plan over the simulation window → {slot ts_ms: mode}."""
+    """One optimiser plan → {slot ts_ms: mode}, as far as the controller itself plans
+    (plan_end_ms); later slots are absent, i.e. plain self-consumption."""
     solar_by_ts = {r['ts_ms']: r.get('pv_w') or 0.0 for r in solar_fc}
     load_by_ts  = {r['ts_ms']: battery_load_w(r) for r in load_fc if r.get('w') is not None}
     p_ts = [p['ts'] for p in prices_sorted]
@@ -208,7 +209,7 @@ def _optimizer_plan_modes(start_soc, capacity_kwh, solar_fc, load_fc, prices_sor
         i = bisect.bisect_right(p_ts, t) - 1
         return (prices_sorted[i]['import'], prices_sorted[i].get('export') or 0.0) if i >= 0 else None
     first = int((cutoff_ms // 900_000 + 1) * 900_000)
-    end   = max(r['ts_ms'] for r in solar_fc) + 1
+    end   = min(max(r['ts_ms'] for r in solar_fc) + 1, plan_end_ms(prices_sorted, first))
     slots = optimizer_slots(first, end, lambda t: solar_by_ts.get((t // 1_800_000 + 1) * 1_800_000, 0.0),
                             lambda t: load_by_ts.get(t, 0.0), _price_pair)
     modes = optimizer.plan(start_soc, optimizer.CHARGE if gc_state else optimizer.SC, slots,
@@ -1730,24 +1731,28 @@ async def api_automode_get():
     }
 
 
-def _auto_plan_view(hours: float) -> dict:
-    """Plan vs. actual over [now − hours, now + hours] for the auto-mode view:
+def _auto_plan_view(hours: float | None) -> dict:
+    """Plan vs. actual for the auto-mode view, over [now − hours, now + hours] but never
+    past the end of the plan (last confirmed price); hours=None = 6 h back + whole plan:
     the optimiser's stored plan (past slots = the last plan made before they ran),
     the controller's actual mode changes, measured battery SoC/power and import
     prices. Blocking; run in executor."""
     now_ms  = int(time.time() * 1000)
-    from_ms = now_ms - int(hours * 3_600_000)
-    to_ms   = now_ms + int(hours * 3_600_000)
+    from_ms = now_ms - int((hours or 6) * 3_600_000)
+    ahead   = store.load_prices(now_ms - 3_600_000, now_ms + 48 * 3_600_000)
+    plan_to = max(plan_end_ms(ahead, now_ms), now_ms)
+    to_ms   = min(plan_to, now_ms + int(hours * 3_600_000)) if hours else plan_to
     # Commands from a day earlier, so the mode already active at from_ms is known.
     cmds = store.load_auto_commands(from_ms / 1000 - 86_400)
     first = next((i for i, c in enumerate(cmds) if c['ts'] * 1000 >= from_ms), len(cmds))
     cmds = cmds[max(0, first - 1):]
     prices = [{'ts': p['ts'], 'import': p['import']}
-              for p in store.load_prices(from_ms - 3_600_000, to_ms)]
+              for p in store.load_prices(from_ms - 3_600_000, to_ms - 1)]
     return {
         'now_ms':            now_ms,
         'from_ms':           from_ms,
         'to_ms':             to_ms,
+        'plan_to_ms':        plan_to,
         'optimizer_enabled': optimizer_enabled(),
         'auto_enabled':      _auto_controller.enabled,
         'plan':              store.load_auto_plan(from_ms - 900_000, to_ms),
@@ -1758,9 +1763,10 @@ def _auto_plan_view(hours: float) -> dict:
 
 
 @app.get('/api/automode/plan')
-async def api_automode_plan(hours: float = 12):
-    """Plan vs. actual for the auto-mode view; hours (each side of now) is clamped 1–48."""
-    hours = max(1.0, min(48.0, hours))
+async def api_automode_plan(hours: float = 0):
+    """Plan vs. actual for the auto-mode view; hours (each side of now) is clamped 1–48,
+    0 = the whole plan. The future side ends where confirmed prices end."""
+    hours = max(1.0, min(48.0, hours)) if hours > 0 else None
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _auto_plan_view, hours)
 

@@ -171,7 +171,8 @@ SCHEMA: list[dict] = [
              'Takes effect immediately.'},
             {'key': 'OPTIMIZER_ENABLED', 'label': 'Use the battery optimiser', 'type': 'bool',
              'default': '0', 'help': 'Plan the cheapest charge / hold / self-consumption schedule '
-             'over the next 36 h from the solar, load and price forecasts, re-planned every 15 min, '
+             'as far ahead as electricity prices are confirmed (never on price forecasts), using the '
+             'solar and load forecasts and re-planned every 15 min, '
              'instead of the fixed grid-charge and hold rules. It may charge from the grid even when '
              '"Allow grid charging" is off. Replayed over Aug–Oct 2026 it saved about 30 DKK per 40 '
              'days vs the rules. Negative-price handling and the EV lock still take precedence. '

@@ -614,7 +614,8 @@ input[type=checkbox] { width: 16px; height: 16px; cursor: pointer; accent-color:
   /* Modal: full-width on narrow screens */
   .modal-box { width: 98vw !important; height: min(90dvh, 520px) !important; }
   .modal-hdr { flex-wrap: wrap; gap: 8px; }
-  .modal-actions { flex-wrap: wrap; }
+  .modal-actions { flex-wrap: wrap; min-width: 0; max-width: 100%; }
+  #modal-range button { padding: 4px 6px !important; }
 }
 </style>
 </head>
@@ -643,7 +644,7 @@ input[type=checkbox] { width: 16px; height: 16px; cursor: pointer; accent-color:
     <div class="dash">
 
     <!-- What Lyset is doing right now, in plain words -->
-    <div id="auto-status-bar" class="status-strip clickable" onclick="openAutoChart()" title="Click for the plan vs. what actually ran (± 6/12/24 h)">
+    <div id="auto-status-bar" class="status-strip clickable" onclick="openAutoChart()" title="Click for the plan vs. what actually ran as far ahead as prices are confirmed">
       <span id="d-status-dot" class="status-dot"></span>
       <div class="status-text">
         <div id="d-status-title" class="status-title">Waiting for data&hellip;</div>
@@ -927,6 +928,7 @@ input[type=checkbox] { width: 16px; height: 16px; cursor: pointer; accent-color:
         <button id="modal-bands-btn" onclick="toggleBands()" style="font-size:11px;padding:4px 10px;display:none;border-color:var(--accent)">Bands: On</button>
         <button id="modal-smooth-btn" onclick="toggleSmooth()" style="font-size:11px;padding:4px 10px;border-color:var(--accent)">Smooth: On</button>
         <span id="modal-range" style="display:none;gap:4px">
+          <button data-h="0"  onclick="setAutoPlanHours(0)"  title="6 hours back and the whole plan ahead, to the last confirmed price" style="font-size:11px;padding:4px 9px">Whole plan</button>
           <button data-h="6"  onclick="setAutoPlanHours(6)"  title="6 hours back and 6 hours ahead"  style="font-size:11px;padding:4px 9px">±6 h</button>
           <button data-h="12" onclick="setAutoPlanHours(12)" title="12 hours back and 12 hours ahead" style="font-size:11px;padding:4px 9px">±12 h</button>
           <button data-h="24" onclick="setAutoPlanHours(24)" title="24 hours back and 24 hours ahead" style="font-size:11px;padding:4px 9px">±24 h</button>
@@ -2536,12 +2538,13 @@ async function toggleAutoMode() {
 }
 
 // ── Auto mode view: optimiser plan vs. what actually ran ───────────────────────
-// Opened from the auto-mode status banner. Two colour lanes over a ±N h window —
+// Opened from the auto-mode status banner. Two colour lanes over the whole plan (0) or
+// a ±N h window, never past the last confirmed price (where the plan itself ends) —
 // "Plan" (the optimiser's plan; a past slot shows the last plan made before it ran)
 // and "Actual" (the controller's mode changes) — above planned vs. measured battery
 // SoC and the import price, so a planned charge that never happened stands out.
 const _MODAL_HINT_DEFAULT = 'Scroll to zoom \u00b7 Drag to pan';
-let _autoPlanHours = +(localStorage.getItem('autoPlanHours') || 12);
+let _autoPlanHours = +(localStorage.getItem('autoPlanRange') || 0);
 let _autoPlanTimer = null;
 let _autoPlanSeq = 0;
 const _PLAN_LANE = {
@@ -2557,7 +2560,7 @@ function _scheduleAutoPlanRefresh() {
 
 function setAutoPlanHours(h) {
   _autoPlanHours = h;
-  try { localStorage.setItem('autoPlanHours', String(h)); } catch (e) {}
+  try { localStorage.setItem('autoPlanRange', String(h)); } catch (e) {}
   openAutoChart();
 }
 
@@ -2659,6 +2662,9 @@ async function openAutoChart() {
   if (seq !== _autoPlanSeq || _modalKey !== '_auto_mode') return;   // closed or superseded
 
   const now = d.now_ms, from = d.from_ms, to = d.to_ms;
+  document.getElementById('modal-title').textContent = 'Auto mode \u2014 plan vs. actual' + (d.plan_to_ms > now
+    ? ` \u00b7 prices confirmed until ${new Date(d.plan_to_ms).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}`
+    : ' \u00b7 no confirmed prices ahead');
   const planSegs = _mergeSegs(d.plan.map(p => [p.ts_ms, p.ts_ms + 900000, p.mode,
     (_PLAN_LANE[p.mode] || _PLAN_LANE.sc).color]));
   const cmds = d.commands;

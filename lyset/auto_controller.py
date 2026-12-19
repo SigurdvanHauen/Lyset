@@ -122,7 +122,7 @@ def battery_wear_dkk() -> float:
         return 0.4
 
 
-OPTIMIZER_HORIZON_H = 36
+OPTIMIZER_HORIZON_H = 36   # upper bound; the plan also stops where confirmed prices end
 
 # Control registers the poll reads back, for _apply's re-send-on-mismatch check.
 # 47087 'charge from grid' is switched ON for a forced GRID charge: since the
@@ -135,6 +135,21 @@ _GRID_CHARGE_ON = 'AutoCtrl: charge from grid ON (wakes a sleeping battery)'
 _PLAN_MODE_NAMES = {optimizer.SC: 'sc', optimizer.HOLD: 'hold', optimizer.CHARGE: 'charge'}
 
 _READBACK_KEYS = {47086: 'batt_working_mode', 47087: 'grid_charge_enable', 47100: 'batt_forced_mode'}
+
+
+def plan_end_ms(prices: list, now_ms: int) -> int:
+    """Where the optimiser's plan ends: at the last confirmed (day-ahead) price, at most
+    OPTIMIZER_HORIZON_H ahead. Forecast prices are never planned on — a guess about the
+    day after must not decide what the battery does now. <= now_ms = nothing confirmed."""
+    end = 0
+    for p in sorted((p for p in prices if p.get('ts') is not None), key=lambda p: p['ts']):
+        p_end = p['ts'] + (900_000 if p.get('resolution') == '15m' else 3_600_000)
+        if p_end <= now_ms:
+            continue
+        if p.get('forecast'):
+            break
+        end = p_end
+    return min(end, now_ms + OPTIMIZER_HORIZON_H * 3_600_000)
 
 
 def optimizer_slots(start_ms: int, end_ms: int, solar_at: Callable, load_at: Callable,
@@ -663,7 +678,7 @@ class AutoController:
                 if p.get('ts') is not None and p['ts'] <= t and (best is None or p['ts'] > best['ts']):
                     best = p
             return (best['import'], best.get('export') or 0.0) if best else None
-        slots = optimizer_slots(slot, slot + OPTIMIZER_HORIZON_H * 3_600_000,
+        slots = optimizer_slots(slot, plan_end_ms(prices, slot),
                                 lambda t: self._solar_at((t // 1_800_000 + 1) * 1_800_000),
                                 self._load_at, price_at)
         cap = data.get('batt_rated_capacity') or 5.0
