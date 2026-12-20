@@ -114,8 +114,8 @@ def optimizer_switch_penalty() -> float:
 
 def battery_wear_dkk() -> float:
     """DKK the optimiser charges per kWh discharged, for the battery life it uses, so
-    a cycle must beat losses AND wear. Replay 2026-10-27..12-18: 0.4 cut discharged
-    energy 46 % (3.8 -> 2.1 kWh/day) for 0.47 DKK/day less saving."""
+    a cycle must beat losses AND wear. Replay 2026-10-27..12-18 (hold
+    drain included): 0.2 -> 2.1 kWh/day and 2.76 DKK/day, 0.4 -> 1.8 and 2.65."""
     try:
         return max(0.0, float(os.getenv('BATTERY_WEAR_DKK_KWH', '0.4')))
     except ValueError:
@@ -372,7 +372,7 @@ _FORCED_PERIOD_MIN      = 30    # duration sent with every forced charge/dischar
                                 # update had 47083=0, so each 'force CHARGE' was accepted and ended
                                 # at once. Renewed every 15-min slot while forcing; if Lyset stops,
                                 # the inverter falls back by itself within 30 min.
-FULL_SOC                = 98.0  # at/above this an optimiser CHARGE is executed as HOLD: its
+FULL_SOC                = optimizer.FULL_SOC  # at/above this an optimiser CHARGE is executed as HOLD: its
                                 # (98, not 99: the pack tops out at 98.7-99.2 %, so at 99 a
                                 # full pack kept getting 15-min forced-charge blocks —
                                 # dozens a night on 2026-11-13/14 and 12-15.)

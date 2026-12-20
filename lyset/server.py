@@ -469,6 +469,7 @@ def _simulate_soc(
 
         else:
             # No price data — pure self-consumption
+            do_hold = False
             curtail_export = False
             batt_kw = min(net_kw, max_power_kw) if net_kw >= 0 else max(net_kw, -max_power_kw)
 
@@ -489,6 +490,8 @@ def _simulate_soc(
             batt_kw = max(batt_kw, -max_dis_kw)
 
         energy_kwh = batt_kw * SLOT_H * (charge_eff if batt_kw >= 0 else 1.0 / discharge_eff)
+        if do_hold:
+            energy_kwh -= optimizer.HOLD_DRAIN_KW * SLOT_H
         grid_kw    = batt_kw - net_kw + ev_by_ts.get(ts_ms, 0.0) / 1000.0
         if curtail_export:
             grid_kw = max(0.0, grid_kw)   # negative export: curtail surplus, never sell

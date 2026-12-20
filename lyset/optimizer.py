@@ -23,6 +23,12 @@ SC, HOLD, CHARGE = 0, 1, 2
 _N_MODES = 3
 _SOC_STEPS = 181          # 0.5 %-point grid between min_soc and 100 %
 _SLOT_H = 0.25
+# Stored energy an idle battery loses while held (kW). Measured over the first real hold,
+# 2026-12-19 15:07 -> 12-20 12:40: a constant 63 W out of the battery, SoC 93 -> 59 %
+# (1.6 %-points an hour), with no visible drop in grid import against nights with the
+# battery asleep — so it buys nothing.
+HOLD_DRAIN_KW = 0.067
+FULL_SOC = 98.0            # at or above this the controller runs a CHARGE as a HOLD
 
 
 def _step(soc: np.ndarray, mode: int, pv_kw: float, load_kw: float, ev_kw: float,
@@ -40,11 +46,15 @@ def _step(soc: np.ndarray, mode: int, pv_kw: float, load_kw: float, ev_kw: float
     elif mode == HOLD:
         b = np.zeros_like(soc)
     else:
-        b = np.minimum(pmax, head)
+        b = np.where(soc >= FULL_SOC, 0.0, np.minimum(pmax, head))
     grid = load_kw + ev_kw - pv_kw + b
     if exp < 0:
         grid = np.maximum(grid, 0.0)
     stored = b * _SLOT_H * np.where(b > 0, chg_eff, 1.0 / dis_eff)
+    if mode == HOLD:
+        stored = stored - HOLD_DRAIN_KW * _SLOT_H
+    elif mode == CHARGE:      # full pack = a hold in practice, drain included
+        stored = np.where(soc >= FULL_SOC, -HOLD_DRAIN_KW * _SLOT_H, stored)
     soc2 = np.clip(soc + stored / cap * 100.0, min_soc, 100.0)
     cost = (np.where(grid > 0, grid * imp, grid * exp) + wear * np.maximum(-b, 0.0)) * _SLOT_H
     return soc2, cost
